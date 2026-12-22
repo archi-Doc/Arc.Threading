@@ -32,20 +32,6 @@ namespace Arc.Threading;
 [DebuggerDisplay("{ToString()}")]
 public class ExecutionCore : CancellationTokenSource, IDisposable
 {
-    /// <summary>
-    /// Validates an execution delegate before attaching the execution to its parent.
-    /// </summary>
-    /// <param name="parent">The owning group.</param>
-    /// <param name="method">The execution delegate.</param>
-    /// <returns>The validated parent group.</returns>
-    /// <exception cref="ArgumentNullException"><paramref name="parent"/> or <paramref name="method"/> is <see langword="null"/>.</exception>
-    protected static ExecutionGroup ValidateArguments(ExecutionGroup parent, Delegate method)
-    {
-        ArgumentNullException.ThrowIfNull(parent);
-        ArgumentNullException.ThrowIfNull(method);
-        return parent;
-    }
-
     private const int WaitInterval = 10;
 
     private static int lastId; // Source of default identifiers; 0 is reserved for the root and detached executions.
@@ -98,7 +84,11 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
     /// <exception cref="ObjectDisposedException">This execution or the new parent has been disposed.</exception>
     public ExecutionGroup? Parent
     {
-        get => this.parent;
+        get
+        {
+            return this.parent;
+        }
+
         set
         {
             var terminateImmediately = false;
@@ -558,6 +548,20 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
     public override string ToString()
     {
         return $"Core {this.Name} {(ushort)this.Id:x4}"; // Display only the lower 16 bits to keep DebuggerDisplay compact.
+    }
+
+    /// <summary>
+    /// Validates an execution delegate before attaching the execution to its parent.
+    /// </summary>
+    /// <param name="parent">The owning group.</param>
+    /// <param name="method">The execution delegate.</param>
+    /// <returns>The validated parent group.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="parent"/> or <paramref name="method"/> is <see langword="null"/>.</exception>
+    protected static ExecutionGroup ValidateArguments(ExecutionGroup parent, Delegate method)
+    {
+        ArgumentNullException.ThrowIfNull(parent);
+        ArgumentNullException.ThrowIfNull(method);
+        return parent;
     }
 
     /// <summary>

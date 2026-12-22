@@ -20,15 +20,6 @@ namespace Arc.Threading;
 /// </remarks>
 public class MicroSleep : IDisposable
 {
-    [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
-    private static extern uint timeBeginPeriod(uint uMilliseconds);
-
-    [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
-    private static extern uint timeEndPeriod(uint uMilliseconds);
-
-    [DllImport("libc", SetLastError = true)]
-    private static extern int nanosleep(ref Timespec req, ref Timespec rem);
-
     private struct Timespec
     {// struct timespec { time_t tv_sec; long tv_nsec; }: both are pointer-sized (nint), not always 64-bit.
         public Timespec(nint seconds, nint nanoseconds)
@@ -48,16 +39,9 @@ public class MicroSleep : IDisposable
     /// </summary>
     private class WaitableTimerEx : WaitHandle
     {
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern SafeWaitHandle CreateWaitableTimerEx(IntPtr lpTimerAttributes, string? lpTimerName, uint dwFlags, uint dwDesiredAccess);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool SetWaitableTimer(SafeWaitHandle hTimer, [In] ref long pDueTime, int lPeriod, IntPtr pfnCompletionRoutine, IntPtr lpArgToCompletionRoutine, [MarshalAs(UnmanagedType.Bool)] bool fResume);
-
         public WaitableTimerEx()
         {
-            this.SafeWaitHandle = CreateWaitableTimerEx(IntPtr.Zero, default, 2, 0x1F0003); // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS
+            this.SafeWaitHandle = CreateWaitableTimerEx(nint.Zero, default, 2, 0x1F0003); // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS
             if (this.SafeWaitHandle.IsInvalid)
             {
                 var error = Marshal.GetLastPInvokeError();
@@ -72,13 +56,20 @@ public class MicroSleep : IDisposable
         /// <param name="dueTime">A negative relative due time in 100-nanosecond units.</param>
         public void Wait(long dueTime)
         {
-            if (!SetWaitableTimer(this.SafeWaitHandle, ref dueTime, 0, IntPtr.Zero, IntPtr.Zero, false))
+            if (!SetWaitableTimer(this.SafeWaitHandle, ref dueTime, 0, nint.Zero, nint.Zero, false))
             {
                 throw new Win32Exception(Marshal.GetLastPInvokeError());
             }
 
             this.WaitOne();
         }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern SafeWaitHandle CreateWaitableTimerEx(nint lpTimerAttributes, string? lpTimerName, uint dwFlags, uint dwDesiredAccess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetWaitableTimer(SafeWaitHandle hTimer, [In] ref long pDueTime, int lPeriod, nint pfnCompletionRoutine, nint lpArgToCompletionRoutine, [MarshalAs(UnmanagedType.Bool)] bool fResume);
     }
 
     /// <summary>
@@ -202,6 +193,15 @@ public class MicroSleep : IDisposable
 
         this.CurrentMode = MicroSleepMode.Disposed;
     }
+
+    [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
+    private static extern uint timeBeginPeriod(uint uMilliseconds);
+
+    [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
+    private static extern uint timeEndPeriod(uint uMilliseconds);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int nanosleep(ref Timespec req, ref Timespec rem);
 
     private static void SleepUnix(Timespec request)
     {
