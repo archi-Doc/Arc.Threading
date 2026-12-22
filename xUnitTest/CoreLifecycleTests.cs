@@ -53,10 +53,10 @@ public class CoreLifecycleTests
             root,
             c =>
             {
-                started.Set();
                 while (c.CanContinue)
                 {
                     Interlocked.Increment(ref iterations);
+                    started.Set(); // Termination is requested only after the first pass has begun.
                     c.CancellationToken.WaitHandle.WaitOne(10); // Returns as soon as termination is requested; the timeout only bounds each pass.
                 }
 

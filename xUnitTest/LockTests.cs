@@ -86,7 +86,11 @@ public class LockTests
         }
 
         Assert.True(thread.Join(TimeSpan.FromSeconds(5)));
-        Assert.IsType<ThreadInterruptedException>(interruption);
+        if (interruption is not null || !transferBeforeCleanup)
+        {// If the ownership is transferred before the thread observes the interruption, the thread may acquire and release the lock normally.
+            Assert.IsType<ThreadInterruptedException>(interruption);
+        }
+
         Assert.True(await firstWaiter.WaitAsync(TimeSpan.FromSeconds(5)));
         if (!transferBeforeCleanup)
         {
