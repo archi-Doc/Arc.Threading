@@ -28,8 +28,8 @@ public class UtilityTests
     public void AllocationEstimatesAndExceptionConstructors()
     {
         Assert.Equal(sizeof(long), EstimateSize.Struct<long>());
-        Assert.Equal(IntPtr.Size, EstimateSize.Struct<object>());
-        Assert.True(EstimateSize.Class<object>() >= IntPtr.Size * 2);
+        Assert.Equal(nint.Size, EstimateSize.Struct<object>());
+        Assert.True(EstimateSize.Class<object>() >= nint.Size * 2);
         Assert.True(EstimateSize.Constructor(() => new byte[100]) >= 100);
         Assert.Throws<ArgumentNullException>(() => EstimateSize.Constructor(null!));
         var cause = new InvalidOperationException();

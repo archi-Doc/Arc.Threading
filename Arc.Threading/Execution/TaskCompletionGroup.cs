@@ -47,7 +47,8 @@ public class TaskCompletionGroup : ExecutionGroup
     /// <param name="isIndependent">
     /// Whether recursive termination and waiting skip this group by default. Parent disposal detaches independent groups without canceling them.
     /// </param>
-    /// <param name="signalHandler">An optional <see cref="ExecutionSignalHandler"/> that handles execution signals for this group.
+    /// <param name="signalHandler">
+    /// An optional <see cref="ExecutionSignalHandler"/> that handles execution signals for this group.
     /// It replaces the default forwarding of signals to the children.
     /// </param>
     /// <exception cref="System.ArgumentNullException"><paramref name="parent"/> is <see langword="null"/>.</exception>

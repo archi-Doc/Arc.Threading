@@ -55,104 +55,6 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
     /// </remarks>
     public delegate void JobProcessor(object worker, TJob job);
 
-    private static async Task Process(ReusableJobWorker<TJob> worker)
-    {
-        while (worker.CanContinue)
-        {
-            var addEvent = worker.addEvent;
-            if (addEvent is null)
-            {// Disposed
-                goto Terminated;
-            }
-
-            try
-            {
-                if (await addEvent.WaitAsync(worker.CancellationToken).ConfigureAwait(false) != true)
-                {
-                    goto Terminated;
-                }
-            }
-            catch
-            {
-                goto Terminated;
-            }
-
-            // worker.OnBeforeProcessJob();
-            Interlocked.Increment(ref worker.numberOfTasks);
-            while (worker.pendingJobs.TryDequeue(out var job))
-            {
-                Debug.Assert(job.State == ReusableJobState.Pending);
-                var numberOfPendingJobs = Interlocked.Decrement(ref worker.numberOfPendingJobs);
-
-                if (worker.MaxConcurrentTasks > 1)
-                {
-                    worker.TryAddConcurrentTask(numberOfPendingJobs);
-                }
-
-                await ProcessJob(worker, job).ConfigureAwait(false);
-
-                if (!worker.CanContinue)
-                {// To prevent the job from freezing, complete the acquired job first, then check whether it has been terminated.
-                    worker.DecrementTasks();
-                    goto Terminated;
-                }
-            }
-
-            worker.DecrementTasks();
-            // worker.OnAfterProcessJob();
-        }
-
-Terminated:
-        worker.AbortAllJobs();
-        if (Volatile.Read(ref worker.numberOfTasks) != 0)
-        {
-            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-
-            // Full fence: the publication must be visible before re-reading the counter (pairs with Interlocked.Decrement in DecrementTasks).
-            Interlocked.Exchange(ref worker.concurrentTasksCompletion, completion);
-            if (Volatile.Read(ref worker.numberOfTasks) != 0)
-            {
-                await completion.Task.ConfigureAwait(false);
-            }
-        }
-
-        worker.OnTerminated();
-    }
-
-    // Pooled builder: avoids a state machine allocation for each job that completes asynchronously. Each result is awaited exactly once.
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private static async ValueTask ProcessJob(ReusableJobWorker<TJob> worker, TJob job)
-    {
-        try
-        {
-            if (!worker.CanContinue)
-            {
-                job.State = ReusableJobState.Aborted;
-                return;
-            }
-
-            job.State = ReusableJobState.Running;
-            if (worker.processJob is null)
-            {
-                await worker.ProcessJobAsync(job, worker.CancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                worker.processJob(worker, job);
-            }
-
-            job.State = ReusableJobState.Completed;
-        }
-        catch
-        {
-            job.State = ReusableJobState.Aborted;
-        }
-        finally
-        {
-            worker.FinishJob(job);
-        }
-    }
-
     #region FieldAndProperty
 
     /// <summary>
@@ -168,7 +70,11 @@ Terminated:
     /// <exception cref="ArgumentOutOfRangeException">The value is less than 1.</exception>
     public int MaxConcurrentTasks
     {
-        get => Volatile.Read(ref this.maxConcurrentTasks);
+        get
+        {
+            return Volatile.Read(ref this.maxConcurrentTasks);
+        }
+
         set
         {
             ArgumentOutOfRangeException.ThrowIfLessThan(value, 1);
@@ -547,6 +453,104 @@ Terminated:
                 this.addEvent = null;
                 this.AbortAllJobs();
             }
+        }
+    }
+
+    private static async Task Process(ReusableJobWorker<TJob> worker)
+    {
+        while (worker.CanContinue)
+        {
+            var addEvent = worker.addEvent;
+            if (addEvent is null)
+            {// Disposed
+                goto Terminated;
+            }
+
+            try
+            {
+                if (await addEvent.WaitAsync(worker.CancellationToken).ConfigureAwait(false) != true)
+                {
+                    goto Terminated;
+                }
+            }
+            catch
+            {
+                goto Terminated;
+            }
+
+            // worker.OnBeforeProcessJob();
+            Interlocked.Increment(ref worker.numberOfTasks);
+            while (worker.pendingJobs.TryDequeue(out var job))
+            {
+                Debug.Assert(job.State == ReusableJobState.Pending);
+                var numberOfPendingJobs = Interlocked.Decrement(ref worker.numberOfPendingJobs);
+
+                if (worker.MaxConcurrentTasks > 1)
+                {
+                    worker.TryAddConcurrentTask(numberOfPendingJobs);
+                }
+
+                await ProcessJob(worker, job).ConfigureAwait(false);
+
+                if (!worker.CanContinue)
+                {// To prevent the job from freezing, complete the acquired job first, then check whether it has been terminated.
+                    worker.DecrementTasks();
+                    goto Terminated;
+                }
+            }
+
+            worker.DecrementTasks();
+            // worker.OnAfterProcessJob();
+        }
+
+Terminated:
+        worker.AbortAllJobs();
+        if (Volatile.Read(ref worker.numberOfTasks) != 0)
+        {
+            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            // Full fence: the publication must be visible before re-reading the counter (pairs with Interlocked.Decrement in DecrementTasks).
+            Interlocked.Exchange(ref worker.concurrentTasksCompletion, completion);
+            if (Volatile.Read(ref worker.numberOfTasks) != 0)
+            {
+                await completion.Task.ConfigureAwait(false);
+            }
+        }
+
+        worker.OnTerminated();
+    }
+
+    // Pooled builder: avoids a state machine allocation for each job that completes asynchronously. Each result is awaited exactly once.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask ProcessJob(ReusableJobWorker<TJob> worker, TJob job)
+    {
+        try
+        {
+            if (!worker.CanContinue)
+            {
+                job.State = ReusableJobState.Aborted;
+                return;
+            }
+
+            job.State = ReusableJobState.Running;
+            if (worker.processJob is null)
+            {
+                await worker.ProcessJobAsync(job, worker.CancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                worker.processJob(worker, job);
+            }
+
+            job.State = ReusableJobState.Completed;
+        }
+        catch
+        {
+            job.State = ReusableJobState.Aborted;
+        }
+        finally
+        {
+            worker.FinishJob(job);
         }
     }
 

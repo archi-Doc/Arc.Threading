@@ -18,6 +18,11 @@ public class SemaphoreLock : ILockable, IAsyncLockable
 {// object:16, 1+2+4+8+8+8 -> 47
     private const int DefaultSpinCountBeforeWait = 35 * 4;
 
+    /// <summary>
+    /// Gets a value indicating whether the lock is currently held by any caller.
+    /// </summary>
+    public bool IsLocked => Volatile.Read(ref this.entered);
+
     private object SyncObject => this; // lock (this) is a bad practice but...
 
     private bool entered = false;
@@ -56,11 +61,6 @@ public class SemaphoreLock : ILockable, IAsyncLockable
 
         return this.EnterScopeAsyncCore(task);
     }
-
-    /// <summary>
-    /// Gets a value indicating whether the lock is currently held by any caller.
-    /// </summary>
-    public bool IsLocked => Volatile.Read(ref this.entered);
 
     /// <summary>
     /// Attempts to acquire the exclusive lock without waiting for it to be released.
@@ -220,7 +220,8 @@ public class SemaphoreLock : ILockable, IAsyncLockable
     /// <summary>
     /// Asynchronously waits to acquire the lock within the specified timeout.
     /// </summary>
-    /// <param name="timeout">The maximum time to wait for the lock.<br/>
+    /// <param name="timeout">
+    /// The maximum time to wait for the lock.<br/>
     /// <see cref="TimeSpan.Zero"/>: The method returns immediately.<br/>
     /// <see cref="Timeout.InfiniteTimeSpan"/>: The method waits indefinitely until the lock is acquired.
     /// </param>
@@ -249,7 +250,8 @@ public class SemaphoreLock : ILockable, IAsyncLockable
     /// <summary>
     /// Asynchronously waits to enter the <see cref="SemaphoreLock"/> with a specified timeout and cancellation token.
     /// </summary>
-    /// <param name="timeout">The maximum time to wait for the lock.<br/>
+    /// <param name="timeout">
+    /// The maximum time to wait for the lock.<br/>
     /// <see cref="TimeSpan.Zero"/>: The method returns immediately.<br/>
     /// <see cref="Timeout.InfiniteTimeSpan"/>: The method waits indefinitely until the lock is acquired.
     /// </param>
