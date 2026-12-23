@@ -43,7 +43,8 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
 #pragma warning disable SA1307 // Accessible fields should begin with upper-case letter
 #pragma warning disable SA1401 // Fields should be private
 #pragma warning disable SA1202 // Elements should be ordered by access
-    private int disposed;
+    private bool disposed;
+    private int sourceUsers = 1; // Dispose(bool) and each running CancelSource(); the last one releases the cancellation source.
     internal ExecutionGroup? parent; // Root.SyncObject
 #pragma warning restore SA1202 // Elements should be ordered by access
 #pragma warning restore SA1401 // Fields should be private
@@ -177,7 +178,7 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
     /// <summary>
     /// Gets a value indicating whether this instance has been disposed.
     /// </summary>
-    public bool IsDisposed => Volatile.Read(ref this.disposed) != 0;
+    public bool IsDisposed => Volatile.Read(ref this.disposed);
 
     /// <summary>
     /// Gets the <see cref="System.Threading.CancellationToken"/> associated with this execution.
@@ -560,7 +561,7 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
     /// </remarks>
     protected override void Dispose(bool disposing)
     {
-        if (Interlocked.Exchange(ref this.disposed, 1) != 0)
+        if (Interlocked.Exchange(ref this.disposed, true))
         {
             return;
         }
@@ -568,9 +569,12 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
         if (disposing)
         {
             this.RequestTerminationCore(remove: true, default);
+            this.ReleaseSource(); // Calls base.Dispose(true), now or when a concurrent cancellation has finished.
         }
-
-        base.Dispose(disposing);
+        else
+        {
+            base.Dispose(false);
+        }
     }
 
     private static bool IsAncestorOf(ExecutionCore ancestor, ExecutionCore core)
@@ -589,20 +593,19 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
         return false;
     }
 
-    private static void ProcessCancellationInternal(ref TemporaryList<ExecutionCore> list, ExecutionCore core, bool remove, TerminationOptions options)
+    /// <summary>
+    /// Collects the executions of a subtree that are not canceled yet, descendants first. Requires <c>Root.SyncObject</c>.
+    /// </summary>
+    private static void CollectUncanceledInternal(ref TemporaryList<ExecutionCore> list, ExecutionCore core, TerminationOptions options)
     {
         if (core is ExecutionGroup group)
-        {// The traversal never adds or removes children of the group being iterated, so the list can be iterated without a snapshot.
+        {
             foreach (var x in group.GetChildrenSpanInternal())
             {
                 if (!x.IsIndependent ||
                     (options & TerminationOptions.IncludeIndependent) != 0)
                 {
-                    ProcessCancellationInternal(ref list, x, remove, options);
-                }
-                else if (remove)
-                {
-                    x.parent = null;
+                    CollectUncanceledInternal(ref list, x, options);
                 }
             }
         }
@@ -611,75 +614,121 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
         {
             list.Add(core);
         }
+    }
 
-        if (remove)
-        {
-            // core.Root.IdToCore.Remove(core.Id);
-            core.Stack?.RemoveInternal(core); // core.Stack is cleared inside the called method.
-
-            core.Id = 0;
-            core.parent = default;
-            if (core is ExecutionGroup group2)
+    /// <summary>
+    /// Clears the parents, stacks, and identifiers of a subtree. Independent children only lose their parent. Requires <c>Root.SyncObject</c>.
+    /// </summary>
+    private static void DetachInternal(ExecutionCore core)
+    {
+        if (core is ExecutionGroup group)
+        {// The traversal never adds or removes children of the group being iterated, so the list can be iterated without a snapshot.
+            foreach (var x in group.GetChildrenSpanInternal())
             {
-                group2.ClearInternal();
+                if (x.IsIndependent)
+                {
+                    x.parent = null;
+                }
+                else
+                {
+                    DetachInternal(x);
+                }
             }
+
+            group.ClearInternal();
         }
+
+        // core.Root.IdToCore.Remove(core.Id);
+        core.Stack?.RemoveInternal(core); // core.Stack is cleared inside the called method.
+
+        core.Id = 0;
+        core.parent = default;
     }
 
     private void RequestTerminationCore(bool remove, TerminationOptions options)
     {
-        TemporaryList<ExecutionCore> list = default;
-        while (true)
-        {
-            using (this.Root.SyncObject.EnterScope())
-            {
-                if (remove && this is not ExecutionGroup)
-                {// No descendants: detach before canceling.
-                    this.parent?.RemoveChildInternal(this);
-                    ProcessCancellationInternal(ref list, this, true, options);
-                    remove = false;
-                }
-                else
+        if (this is not ExecutionGroup)
+        {// No descendants: only disposal needs the lock.
+            if (remove)
+            {// Detach before canceling.
+                using (this.Root.SyncObject.EnterScope())
                 {
-                    if (remove)
-                    {// Detach this group first, so lookups (GetOrAddGroup, FindChild, ExecutionStack) no longer return it.
-                        this.parent?.RemoveChildInternal(this);
-                        this.Stack?.RemoveInternal(this);
-                    }
-
-                    ProcessCancellationInternal(ref list, this, false, options);
-                    if (remove && list.Count == 0)
-                    {// Detach descendants only once the subtree is fully canceled, so work attached to a descendant later terminates immediately.
-                        ProcessCancellationInternal(ref list, this, true, options); // Detaches only; nothing is left to cancel.
-                        remove = false;
-                    }
+                    this.parent?.RemoveChildInternal(this);
+                    DetachInternal(this);
                 }
             }
 
-            if (list.Count == 0)
+            if (!this.IsCancellationRequested)
             {
-                break;
+                this.CancelSource();
+            }
+
+            return;
+        }
+
+        while (true)
+        {
+            TemporaryList<ExecutionCore> list = default;
+            using (this.Root.SyncObject.EnterScope())
+            {
+                if (remove)
+                {// Detach this group first, so lookups (GetOrAddGroup, FindChild, ExecutionStack) no longer return it.
+                    this.parent?.RemoveChildInternal(this);
+                    this.Stack?.RemoveInternal(this);
+                }
+
+                CollectUncanceledInternal(ref list, this, options);
+                if (list.Count == 0)
+                {
+                    if (remove)
+                    {// Detach descendants only once the subtree is fully canceled, so work attached to a descendant later terminates immediately.
+                        DetachInternal(this);
+                    }
+
+                    return;
+                }
             }
 
             foreach (var x in list)
             {
-                try
-                {
-                    ((CancellationTokenSource)x).Cancel();
-                }
-                catch
-                {// Intentionally ignored. Termination must continue.
-                }
-                finally
-                {
-                    if (x.GetType() == typeof(ExecutionCore))
-                    {// Automatically remove the ExecutionCore after calling Cancel.
-                        x.Dispose();
-                    }
-                }
+                x.CancelSource();
             }
+        }
+    }
 
-            list = default;
+    /// <summary>
+    /// Cancels this execution only, and disposes an instance whose exact type is <see cref="ExecutionCore"/>.
+    /// </summary>
+    private void CancelSource()
+    {
+        // Disposing a CancellationTokenSource while another thread is canceling it can drop its callbacks, which would leave their waiters pending forever.
+        // Therefore keep the source until Cancel() returns: if this execution is disposed in the meantime, its last user releases the source.
+        Interlocked.Increment(ref this.sourceUsers);
+        try
+        {
+            if (!this.IsCancellationRequested)
+            {// Not released yet: disposal cancels the source before releasing it.
+                ((CancellationTokenSource)this).Cancel();
+            }
+        }
+        catch
+        {// Intentionally ignored. Termination must continue.
+        }
+        finally
+        {
+            this.ReleaseSource();
+            if (this.GetType() == typeof(ExecutionCore))
+            {// Automatically remove the ExecutionCore after calling Cancel.
+                this.Dispose();
+            }
+        }
+    }
+
+    private void ReleaseSource()
+    {
+        if (Interlocked.Decrement(ref this.sourceUsers) == 0)
+        {
+            base.Dispose(true);
         }
     }
 }

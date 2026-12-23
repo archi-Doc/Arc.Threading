@@ -180,6 +180,6 @@ public class ExecutionStack
         Debug.Assert(core.Stack == this);
 
         core.Stack = null;
-        this.list.RemoveAt(this.list.LastIndexOf(core)); // The most recently pushed execution is usually removed first.
+        ExecutionExtensions.RemoveLastReference(this.list, core); // The most recently pushed execution is usually removed first.
     }
 }

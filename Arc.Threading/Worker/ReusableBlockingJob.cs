@@ -98,6 +98,6 @@ public record class ReusableBlockingJob : ReusableJob
 
     internal override void _SetSynchronizationPrimitive()
     {
-        this.eventSlim?.Set();
+        this.eventSlim!.Set(); // Created by every constructor.
     }
 }

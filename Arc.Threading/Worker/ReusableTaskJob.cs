@@ -16,7 +16,10 @@ namespace Arc.Threading;
 /// </remarks>
 public record class ReusableTaskJob : ReusableJob
 {
-    private TaskCompletionSource? tcs;
+    private static readonly TaskCompletionSource UnreadMarker = new(); // Not completed, and the task has not been read yet.
+    private static readonly TaskCompletionSource CompletedMarker = new(); // Completed before the task was read. The markers' tasks are never exposed.
+
+    private TaskCompletionSource? tcs; // null: No task, a marker, or the source created when the task was first read.
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ReusableTaskJob"/> class.
@@ -42,17 +45,29 @@ public record class ReusableTaskJob : ReusableJob
     /// <value>
     /// The task that completes when the job is completed or aborted. Inspect <see cref="ReusableJob.State"/> for the outcome.
     /// </value>
+    /// <remarks>Every read returns the same task until the job is returned to the pool. A completion source is allocated only if the first read precedes completion.</remarks>
     /// <exception cref="InvalidOperationException">The job has no synchronization primitive: it has been returned to the pool, or it may have been rented with <see cref="ReusableJobOptions.ReturnToPoolOnCompletion"/>.</exception>
     public Task Task
     {
         get
         {
-            if (this.tcs is null)
+            var current = Volatile.Read(ref this.tcs);
+            if (ReferenceEquals(current, UnreadMarker))
+            {
+                var created = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                current = Interlocked.CompareExchange(ref this.tcs, created, UnreadMarker);
+                if (ReferenceEquals(current, UnreadMarker))
+                {
+                    return created.Task;
+                }
+            }
+
+            if (current is null)
             {
                 ThrowNoSynchronizationPrimitive();
             }
 
-            return this.tcs.Task;
+            return ReferenceEquals(current, CompletedMarker) ? Task.CompletedTask : current.Task;
         }
     }
 
@@ -65,14 +80,7 @@ public record class ReusableTaskJob : ReusableJob
     /// </returns>
     /// <exception cref="InvalidOperationException">The job has no synchronization primitive: it has been returned to the pool, or it may have been rented with <see cref="ReusableJobOptions.ReturnToPoolOnCompletion"/>.</exception>
     public Task WaitAsync(CancellationToken cancellationToken = default)
-    {
-        if (this.tcs is null)
-        {
-            ThrowNoSynchronizationPrimitive();
-        }
-
-        return this.tcs.Task.WaitAsync(cancellationToken);
-    }
+        => this.Task.WaitAsync(cancellationToken);
 
     /// <summary>
     /// Asynchronously waits until this job completes or is aborted, with a timeout and optional cancellation.
@@ -86,14 +94,7 @@ public record class ReusableTaskJob : ReusableJob
     /// <exception cref="InvalidOperationException">The job has no synchronization primitive: it has been returned to the pool, or it may have been rented with <see cref="ReusableJobOptions.ReturnToPoolOnCompletion"/>.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="timeout"/> is negative other than -1 ms, or exceeds 4,294,967,294 milliseconds.</exception>
     public Task WaitAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
-    {
-        if (this.tcs is null)
-        {
-            ThrowNoSynchronizationPrimitive();
-        }
-
-        return this.tcs.Task.WaitAsync(timeout, cancellationToken);
-    }
+        => this.Task.WaitAsync(timeout, cancellationToken);
 
     /// <summary>
     /// Returns an identity-based hash code that does not change when the completion source is replaced.
@@ -105,14 +106,24 @@ public record class ReusableTaskJob : ReusableJob
     internal override void _PrepareSynchronizationPrimitive()
     {
         if (!this.ReturnsToPoolOnCompletion)
-        {// Auto-returned jobs must not be awaited, so they need no completion source.
-            this.tcs ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+        {// Auto-returned jobs must not be awaited, so they need no task.
+            this.tcs ??= UnreadMarker;
         }
     }
 
     internal override void _SetSynchronizationPrimitive()
-    {
-        this.tcs?.TrySetResult();
+    {// Before the first read, only record the completion.
+        var current = Volatile.Read(ref this.tcs);
+        if (ReferenceEquals(current, UnreadMarker))
+        {
+            current = Interlocked.CompareExchange(ref this.tcs, CompletedMarker, UnreadMarker);
+            if (ReferenceEquals(current, UnreadMarker))
+            {
+                return;
+            }
+        }
+
+        current?.TrySetResult();
     }
 
     internal override void _ResetSynchronizationPrimitive()
