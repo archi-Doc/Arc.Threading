@@ -289,15 +289,13 @@ public class ExecutionGroup : ExecutionCore
         child.parent = this;
     }
 
-    internal bool RemoveChildInternal(ExecutionCore child)
+    internal void RemoveChildInternal(ExecutionCore child)
     {
-        if (!this.childrenList.Remove(child))
-        {
-            return false;
-        }
+        Debug.Assert(child.parent == this);
 
+        // Search from the end: short-lived executions are usually the most recently added ones.
+        this.childrenList.RemoveAt(this.childrenList.LastIndexOf(child));
         this.ClearChildrenArrayInternal();
         child.parent = null;
-        return true;
     }
 }

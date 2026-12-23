@@ -29,15 +29,9 @@ public static class ExecutionExtensions
         /// </exception>
         public static async Task<bool> TryDelay(TimeSpan delay, CancellationToken cancellationToken = default)
         {
-            try
-            {
-                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
-                return true;
-            }
-            catch (OperationCanceledException)
-            {
-                return false;
-            }
+            var delayTask = Task.Delay(delay, cancellationToken);
+            await delayTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); // Avoids the cost of throwing on cancellation.
+            return delayTask.IsCompletedSuccessfully;
         }
 
         /// <summary>
@@ -56,15 +50,9 @@ public static class ExecutionExtensions
         /// </exception>
         public static async Task<bool> TryDelay(int millisecondsDelay, CancellationToken cancellationToken = default)
         {
-            try
-            {
-                await Task.Delay(millisecondsDelay, cancellationToken).ConfigureAwait(false);
-                return true;
-            }
-            catch (OperationCanceledException)
-            {
-                return false;
-            }
+            var delayTask = Task.Delay(millisecondsDelay, cancellationToken);
+            await delayTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); // Avoids the cost of throwing on cancellation.
+            return delayTask.IsCompletedSuccessfully;
         }
     }
 

@@ -99,7 +99,7 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
     private readonly ExecutionContext? executionContext = ExecutionContext.Capture(); // The context of the main processing loop.
     private readonly JobProcessor? processJob;
     private readonly ObjectPool<TJob> freeJobs;
-    private AsyncPulseEvent? addEvent = new();
+    private readonly AsyncPulseEvent addEvent = new();
     private TaskCompletionSource? concurrentTasksCompletion;
     private TaskCompletionSource? idleCompletion; // Completed when the worker becomes idle while a completion wait is pending.
     private int numberOfPendingJobs;
@@ -224,7 +224,7 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
         Interlocked.Increment(ref this.numberOfOutstandingJobs);
         Interlocked.Increment(ref this.numberOfPendingJobs);
         this.pendingJobs.Enqueue(job);
-        this.addEvent?.Pulse();
+        this.addEvent.Pulse();
 
         if (this.MaxConcurrentTasks > 1 && Volatile.Read(ref this.numberOfTasks) != 0)
         {
@@ -314,16 +314,8 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
                 {
                     return true;
                 }
-                else if (this.IsDisposed)
-                {
-                    return false;
-                }
-                else if (this.IsTerminated)
-                {
-                    return false;
-                }
-                else if (cancellationToken.IsCancellationRequested || this.IsCancellationRequested)
-                {// Canceled, or the worker is stopping with jobs outstanding.
+                else if (cancellationToken.IsCancellationRequested || this.IsCancellationRequested || this.IsTerminated)
+                {// Canceled, or the worker is stopping (including disposal) with jobs outstanding.
                     return false;
                 }
 
@@ -450,7 +442,6 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
 
             if (disposing)
             {// Release the jobs which will never be processed (e.g. the worker has not been started).
-                this.addEvent = null;
                 this.AbortAllJobs();
             }
         }
@@ -458,26 +449,8 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
 
     private static async Task Process(ReusableJobWorker<TJob> worker)
     {
-        while (worker.CanContinue)
-        {
-            var addEvent = worker.addEvent;
-            if (addEvent is null)
-            {// Disposed
-                goto Terminated;
-            }
-
-            try
-            {
-                if (await addEvent.WaitAsync(worker.CancellationToken).ConfigureAwait(false) != true)
-                {
-                    goto Terminated;
-                }
-            }
-            catch
-            {
-                goto Terminated;
-            }
-
+        while (await worker.addEvent.WaitAsync(worker.CancellationToken).ConfigureAwait(false))
+        {// The wait returns false once the worker is canceled, which includes disposal.
             // worker.OnBeforeProcessJob();
             Interlocked.Increment(ref worker.numberOfTasks);
             while (worker.pendingJobs.TryDequeue(out var job))

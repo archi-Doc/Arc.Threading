@@ -73,7 +73,7 @@ public class DelayBenchmark
         {
             try
             {
-                _ = Task.Delay(delay, cancellationToken1).ConfigureAwait(false);
+                await Task.Delay(delay, cancellationToken1).ConfigureAwait(false);
                 return true;
             }
             catch
@@ -107,7 +107,7 @@ public class DelayBenchmark
     {
         try
         {
-            var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken1, cancellationToken2);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken1, cancellationToken2);
             await Task.Delay(delay, linkedCts.Token).ConfigureAwait(false);
             return true;
         }
@@ -123,7 +123,7 @@ public class DelayBenchmark
         {
             if (cancellationToken2.CanBeCanceled)
             {
-                await Task.Delay(delay, cancellationToken1).WaitAsync(cancellationToken1);
+                await Task.Delay(delay, cancellationToken1).WaitAsync(cancellationToken2);
             }
             else
             {

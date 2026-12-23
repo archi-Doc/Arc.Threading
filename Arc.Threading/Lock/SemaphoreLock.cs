@@ -291,23 +291,19 @@ public class SemaphoreLock : ILockable, IAsyncLockable
                     return Task.FromResult(false);
                 }
 
-                if (timeout == Timeout.InfiniteTimeSpan)
+                if (timeout == Timeout.InfiniteTimeSpan && !cancellationToken.CanBeCanceled)
                 {
-                    if (!cancellationToken.CanBeCanceled)
-                    {
-                        return this.AddAsyncWaiter().Task;
-                    }
-
-                    // Register on the token directly: no timer is needed, so Task.WaitAsync and an async state machine would only add allocations.
-                    var cancelable = new CancelableTaskNode(this);
-                    this.AppendAsyncWaiter(cancelable);
-
-                    // An already canceled token runs the callback inline under the reentrant monitor and completes the task with false.
-                    cancelable.Registration = cancellationToken.UnsafeRegister(static state => ((CancelableTaskNode)state!).Cancel(), cancelable);
-                    return cancelable.Task;
+                    return this.AddAsyncWaiter().Task;
                 }
 
-                return this.WaitUntilCountOrTimeoutAsync(this.AddAsyncWaiter(), timeout, cancellationToken);
+                // Register on the tokens directly: Task.WaitAsync and an async state machine would only add allocations.
+                // The callbacks take this monitor, so they cannot observe the node before it is queued and fully registered.
+                var cancelable = timeout == Timeout.InfiniteTimeSpan ? new CancelableTaskNode(this) : new TimedTaskNode(this, timeout);
+                this.AppendAsyncWaiter(cancelable);
+
+                // An already canceled token runs the callback inline under the reentrant monitor and completes the task with false.
+                cancelable.Registration = cancellationToken.UnsafeRegister(CancelableTaskNode.CancelCallback, cancelable);
+                return cancelable.Task;
             }
         }
     }
@@ -373,11 +369,7 @@ public class SemaphoreLock : ILockable, IAsyncLockable
         {
             var waiterTask = this.head;
             this.RemoveAsyncWaiter(waiterTask);
-            if (waiterTask is CancelableTaskNode cancelable)
-            {// Unregister instead of Dispose: Dispose waits for a running callback, which may be blocked on this monitor.
-                cancelable.Registration.Unregister();
-            }
-
+            (waiterTask as CancelableTaskNode)?.Unregister();
             Volatile.Write(ref this.entered, true);
             waiterTask.TrySetResult(result: true);
         }
@@ -407,26 +399,6 @@ public class SemaphoreLock : ILockable, IAsyncLockable
         }
 
         this.tail = node;
-    }
-
-    private async Task<bool> WaitUntilCountOrTimeoutAsync(TaskNode asyncWaiter, TimeSpan timeout, CancellationToken cancellationToken)
-    {
-        await ((Task)asyncWaiter.Task.WaitAsync(timeout, cancellationToken)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-
-        if (cancellationToken.IsCancellationRequested)
-        {// This may be running inside CancellationTokenSource.Cancel(): leave that thread before taking the monitor or running the caller's continuation.
-            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-        }
-
-        if (asyncWaiter.Task.IsCompleted)
-        {
-            return true;
-        }
-
-        lock (this.SyncObject)
-        {// A waiter that is no longer queued has already been granted the lock by ReleaseNextWaiter().
-            return !this.RemoveAsyncWaiter(asyncWaiter);
-        }
     }
 
     private bool RemoveAsyncWaiter(TaskNode task)
@@ -472,8 +444,10 @@ public class SemaphoreLock : ILockable, IAsyncLockable
         }
     }
 
-    private sealed class CancelableTaskNode : TaskNode
+    private class CancelableTaskNode : TaskNode
     {
+        internal static readonly Action<object?> CancelCallback = static state => ((CancelableTaskNode)state!).Cancel();
+
 #pragma warning disable SA1401 // Fields should be private
         internal CancellationTokenRegistration Registration;
 #pragma warning restore SA1401 // Fields should be private
@@ -485,7 +459,15 @@ public class SemaphoreLock : ILockable, IAsyncLockable
             this.owner = owner;
         }
 
-        internal void Cancel()
+        /// <summary>
+        /// Releases the registrations. Called once, when the node leaves the queue, under the monitor of the owner.
+        /// </summary>
+        internal virtual void Unregister()
+        {// Unregister instead of Dispose: Dispose waits for a running callback, which may be blocked on the monitor.
+            this.Registration.Unregister();
+        }
+
+        private void Cancel()
         {// Runs on the canceling thread: an interrupt there must neither drop the cancellation nor escape from CancellationTokenSource.Cancel().
             var lockTaken = false;
             var interrupted = false;
@@ -494,6 +476,10 @@ public class SemaphoreLock : ILockable, IAsyncLockable
             {
                 EnterUninterruptibly(this.owner.SyncObject, ref lockTaken, ref interrupted);
                 removed = this.owner.RemoveAsyncWaiter(this); // False if already granted.
+                if (removed)
+                {
+                    this.Unregister();
+                }
             }
             finally
             {
@@ -511,6 +497,34 @@ public class SemaphoreLock : ILockable, IAsyncLockable
             if (removed)
             {
                 this.TrySetResult(false);
+            }
+        }
+    }
+
+    private sealed class TimedTaskNode : CancelableTaskNode
+    {
+        private readonly CancellationTokenSource timeoutSource;
+        private readonly CancellationTokenRegistration timeoutRegistration;
+
+        internal TimedTaskNode(SemaphoreLock owner, TimeSpan timeout)
+            : base(owner)
+        {// Starts the timer before the node is queued: if this throws, no waiter is left behind.
+            this.timeoutSource = CancellationTokenPool.Rent();
+            this.timeoutRegistration = this.timeoutSource.Token.UnsafeRegister(CancelCallback, this);
+            this.timeoutSource.CancelAfter(timeout);
+        }
+
+        internal override void Unregister()
+        {
+            base.Unregister();
+            this.timeoutRegistration.Unregister();
+            try
+            {// A source whose timer has fired cannot be reset, so the pool disposes it instead of reusing it.
+                CancellationTokenPool.Return(this.timeoutSource);
+            }
+            catch (ThreadInterruptedException)
+            {// Stopping the timer may block. The caller must still complete this waiter, so abandon the source and deliver the interrupt later.
+                Thread.CurrentThread.Interrupt();
             }
         }
     }
