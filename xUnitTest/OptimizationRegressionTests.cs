@@ -246,6 +246,43 @@ public class OptimizationRegressionTests
     }
 
     [Fact]
+    public async Task TaskJobsCompletedBeforeTheirTaskIsReadExposeACompletedTask()
+    {
+        using var root = new ExecutionRoot();
+        using var worker = new ReusableJobWorker<ReusableTaskJob>(root);
+        var job = worker.Rent();
+        worker.Add(job);
+        Assert.True(await worker.WaitForCompletionAsync(WaitLimit));
+        Assert.Equal(ReusableJobState.Completed, job.State);
+        var completed = job.Task;
+        Assert.True(completed.IsCompletedSuccessfully);
+        Assert.Same(completed, job.Task);
+        Assert.True(job.WaitAsync().IsCompletedSuccessfully);
+        Assert.True(job.WaitAsync(TimeSpan.Zero).IsCompletedSuccessfully);
+        worker.Return(job);
+        Assert.Throws<InvalidOperationException>(() => { _ = job.Task; });
+        Assert.Throws<InvalidOperationException>(() => { _ = job.WaitAsync(); });
+
+        // The next rental does not inherit the completion.
+        var reused = worker.Rent();
+        Assert.Same(job, reused);
+        var pending = reused.Task;
+        Assert.False(pending.IsCompleted);
+        Assert.Same(pending, reused.Task);
+        worker.Add(reused);
+        await pending.WaitAsync(WaitLimit);
+        Assert.Same(pending, reused.Task);
+        worker.Return(reused);
+
+        // An aborted job also releases a waiter that reads the task afterward.
+        var aborted = worker.Rent();
+        worker.Dispose();
+        worker.Add(aborted);
+        Assert.Equal(ReusableJobState.Aborted, aborted.State);
+        Assert.True(aborted.Task.IsCompletedSuccessfully);
+    }
+
+    [Fact]
     public async Task StartBroadcastsDuringConstructionStartEachCoreOnce()
     {
         using var root = new ExecutionRoot();

@@ -13,6 +13,7 @@ namespace Arc.Threading;
 /// </summary>
 /// <remarks>
 /// <see cref="Pulse"/> is thread-safe and never runs the waiter's continuation inline.<br/>
+/// Everything written before a pulse is visible after the wait that consumes it, even if that pulse was coalesced into an earlier one.<br/>
 /// Timeout and cancellation complete the wait with <see langword="false"/> instead of throwing.
 /// A wait with an already canceled token returns <see langword="false"/> without consuming a retained pulse.
 /// </remarks>
@@ -49,21 +50,22 @@ public sealed class AsyncPulseEvent
         while (true)
         {
             var current = Volatile.Read(ref this.waiter);
-            if (current is null)
+            if (current is null && this.retainPulseIfNoWaiter)
             {// No waiter
-                if (!this.retainPulseIfNoWaiter)
-                {// Drop the pulse.
-                    return;
-                }
-
                 if (Interlocked.CompareExchange(ref this.waiter, PulsedSentinel, null) is null)
                 {// Retain the pulse.
                     return;
                 }
             }
-            else if (ReferenceEquals(current, PulsedSentinel))
-            {// Already pulsed
-                return;
+            else if (current is null || ReferenceEquals(current, PulsedSentinel))
+            {// Drop the pulse, or already pulsed
+                // This path writes nothing, so the read above may have been reordered before the caller's preceding writes. The consumer could then
+                // take the retained pulse (or start waiting) without seeing them, and no other pulse would follow. Check again after a full fence.
+                Interlocked.MemoryBarrier();
+                if (ReferenceEquals(Volatile.Read(ref this.waiter), current))
+                {
+                    return;
+                }
             }
             else
             {// Waiting -> Pulse -> No Waiter

@@ -1,8 +1,10 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -149,6 +151,23 @@ public static class ExecutionExtensions
     public static CancellationToken ToCancellationToken(this ExecutionCore executionCore)
     {
         return Unsafe.As<ExecutionCore, CancellationToken>(ref executionCore);
+    }
+
+    /// <summary>
+    /// Removes an execution from a list that contains it, searching from the end.
+    /// </summary>
+    /// <param name="list">The list. The order of the remaining executions is kept.</param>
+    /// <param name="core">The instance to remove.</param>
+    internal static void RemoveLastReference(List<ExecutionCore> list, ExecutionCore core)
+    {// Compares references: List<T>.LastIndexOf() calls Equals(), which a derived type may override to equate different executions.
+        var span = CollectionsMarshal.AsSpan(list);
+        var index = span.Length - 1;
+        while (!ReferenceEquals(span[index], core))
+        {
+            index--;
+        }
+
+        list.RemoveAt(index);
     }
 
     [DoesNotReturn]

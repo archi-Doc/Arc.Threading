@@ -2,7 +2,7 @@
 
 ![NuGet](https://img.shields.io/nuget/v/Arc.Threading) ![Build and Test](https://github.com/archi-Doc/Arc.Threading/workflows/Build%20and%20Test/badge.svg)
 
-Arc.Threading is a .NET 10 library for managing the lifetime of threads and tasks. It arranges threads, tasks, and groups in a cancellable tree, so you can start, signal, terminate, and await whole subtrees. It also provides a pooled job worker and small synchronization primitives designed for low allocation.
+Arc.Threading is a .NET 11 library for managing the lifetime of threads and tasks. It arranges threads, tasks, and groups in a cancellable tree, so you can start, signal, terminate, and await whole subtrees. It also provides a pooled job worker and small synchronization primitives designed for low allocation.
 
 - [Quick start](#quick-start)
 - [Execution trees](#execution-trees)
@@ -29,7 +29,7 @@ Arc.Threading is a .NET 10 library for managing the lifetime of threads and task
 
 ## Quick start
 
-Install the package in a .NET 10 project:
+Install the package in a .NET 11 project:
 
 ```sh
 dotnet add package Arc.Threading
@@ -159,6 +159,7 @@ root.Dispose();
 ### Disposal
 
 - `Dispose()` requests termination, removes the execution from its parent and stack, and resets `Id` to 0. It does not join threads or tasks, and once disposed, the execution is no longer awaited by its ancestors. Repeated calls have no effect.
+- Disposing an execution while another thread is terminating it does not drop its cancellation callbacks: every callback still runs.
 - Disposing a group first detaches it from its parent and stack, so lookups such as `GetOrAddGroup()` and `FindChild()` no longer return it. It then cancels its whole subtree, repeating until nothing attached is left uncanceled. Work attached to a descendant during disposal, for example by a cancellation callback or another thread, is therefore terminated as well. Finally, the non-independent descendants are detached from their parents and stacks. They are canceled but not disposed; thread/task cores still dispose themselves when their delegates exit.
 - Independent children of a disposed group are detached **without** being canceled. They keep running outside the tree, so terminate them yourself.
 - Disposing an `ExecutionRoot` terminates the whole tree, including `BaseGroup`, `IndependentGroup`, unit groups, and all independent descendants. It does not wait; for a graceful shutdown, await `WaitForTerminationAsync()` first.
@@ -223,7 +224,7 @@ public record class PrintJob : ReusableTaskJob
 
 | Job type | Wait primitive |
 | --- | --- |
-| `ReusableTaskJob` | `Task` / `WaitAsync()`; recommended for asynchronous callers. Uses a new completion source for each rental. |
+| `ReusableTaskJob` | `Task` / `WaitAsync()`; recommended for asynchronous callers. Each rental has its own task, created only if it is read before the job completes. |
 | `ReusableBlockingJob` | `Wait()`, backed by one reusable `ManualResetEventSlim`. |
 | `ReusableJob` | None; for fire-and-forget work. |
 
@@ -278,7 +279,7 @@ bool signaled = await waiting;
 - A second concurrent wait throws `InvalidOperationException`.
 - An already canceled token returns `false` without consuming a retained pulse. A zero timeout only checks for a retained pulse.
 - A timeout must be infinite or between 0 and `int.MaxValue` milliseconds.
-- `Pulse()` is lock-free and can be called from any thread.
+- `Pulse()` is lock-free and can be called from any thread. Whatever was written before a pulse is visible once the wait returns, even if that pulse was coalesced into an earlier one.
 
 ## Locks
 
@@ -303,7 +304,7 @@ using (await mutex.EnterScopeAsync())
 | `TryEnter()` | Acquires the lock only if it is free. |
 | `EnterAsync()` / `EnterScopeAsync()` | Waits asynchronously and always acquires the lock. |
 | `EnterAsync(timeout)`, `EnterAsync(ct)`, `EnterAsync(timeout, ct)` | Returns `false` on timeout or cancellation. `TimeSpan.Zero` only tries once. |
-| `Exit()` | Releases the lock. Throws `SynchronizationLockException` if it is not held. |
+| `Exit()` | Releases the lock. Throws `SynchronizationLockException` if it is not held. Interrupting the thread does not prevent the release; the interrupt is delivered at its next blocking call. |
 | `IsLocked` | Whether the lock is held. |
 
 - Pair each successful `Enter()`, `EnterAsync()`, or `TryEnter()` with exactly one `Exit()`, normally in `finally`. Scopes release automatically.
@@ -335,7 +336,7 @@ using (await mutex.EnterScopeAsync())
 | `AbortOrComplete` | A result enum: `Abort` or `Complete`. |
 | `PanicException` | An application-defined fatal error. Throwing it does not terminate the process by itself. |
 
-- **DelayedTaskExecutor** (`new DelayedTaskExecutor(action, delay, cancellationToken)`): the delay starts at the first request; later requests do not restart it. Requests during the delay coalesce. Requests during a run schedule at most one more run, which happens even if the current run fails. A zero delay still runs asynchronously. `Request()` returns `true` if it changed the state. Cancellation drops pending runs. Handle exceptions inside the action, because `Request()` does not expose the background task.
+- **DelayedTaskExecutor** (`new DelayedTaskExecutor(action, delay, cancellationToken)`): the delay starts at the first request; later requests do not restart it. Requests during the delay coalesce, and the run sees everything written before them. Requests during a run schedule at most one more run, which happens even if the current run fails. A zero delay still runs asynchronously. `Request()` returns `true` if it changed the state. Cancellation drops pending runs. Handle exceptions inside the action, because `Request()` does not expose the background task.
 - **SingleTask** and **UniqueWork**: failures and cancellation propagate through the returned task (to every caller sharing a `UniqueWork` run). A new run can start once the current one completes. `UniqueWork` always starts work on the thread pool, never inline under its lock.
 - **MicroSleep**: uses `nanosleep` on Unix and a high-resolution waitable timer on Windows, falling back to `timeBeginPeriod(1)` and `Thread.Sleep` (rounded up to whole milliseconds). `CurrentMode` shows which is used. `Sleep(int microseconds)` rejects negative values and throws `ObjectDisposedException` after disposal; an interrupted Unix sleep resumes for the remaining time. It is not thread-safe, and precision depends on the OS. Dispose it to release native resources (a finalizer also releases the fallback timer period).
 
@@ -355,8 +356,8 @@ using (await mutex.EnterScopeAsync())
 - `TryDelay()` reports cancellation from the task status, without throwing and catching an exception internally.
 - `WaitForTerminationAsync()` polls every 10 ms using one `PeriodicTimer` per call, so expect up to about 10 ms of latency.
 - Each running `TaskCore`, including each worker, occupies a dedicated thread that hosts its asynchronous delegate. Use one worker for a large stream of jobs instead of one core per job.
-- Workers use pooled async state machines for job processing, start additional processors without capturing the caller's context, and wake `WaitForCompletionAsync()` by event instead of polling.
-- `ReusableTaskJob` allocates a completion source per rental (none for auto-returned pooled jobs), `ReusableBlockingJob` reuses its event, and `ReusableJob` has no wait primitive.
+- Workers use pooled async state machines for job processing, start additional processors without capturing the caller's context, and wake `WaitForCompletionAsync()` by event instead of polling. Waking an idle worker and starting an additional processor do not allocate.
+- `ReusableTaskJob` allocates a completion source only if its task is read before the job completes, `ReusableBlockingJob` reuses its event, and `ReusableJob` has no wait primitive.
 
 ## Upgrade notes
 
@@ -401,9 +402,9 @@ dotnet test --project xUnitTest/xUnitTest.csproj -c Release --coverage --coverag
 
 The test project uses Microsoft.Testing.Platform (selected in `global.json`) and its code coverage extension. Reports are written under `artifacts/coverage`. The Build and Test workflow runs the tests with coverage on Windows and Linux, and runs the NativeAOT smoke tests; OS-specific native paths are exercised only on the matching OS.
 
-Tests cover execution ownership and shutdown, delayed startup, worker concurrency and pooling, lock interruption and contention, cancellation races, and allocation-sensitive operations. Coverage percentages describe executed lines and branches; they do not prove the absence of concurrency bugs.
+Tests cover execution ownership and shutdown, delayed startup, worker concurrency and pooling, lock interruption and contention, races between two aligned threads (cancellation, disposal, pulses, and job completion), and allocation-sensitive operations. Coverage percentages describe executed lines and branches; they do not prove the absence of concurrency bugs.
 
-The 2026-12-23 Windows x64 Release run passed 194 tests: line coverage was 95.7% and branch coverage was 96.2%. Remaining gaps are mainly the Unix and fallback paths of `MicroSleep`, which cannot run on Windows, and rare race-retry branches.
+The 2026-12-24 Windows x64 Release run passed 215 tests: line coverage was 96.5% and branch coverage was 97.7%. Remaining gaps are mainly the Unix and fallback paths of `MicroSleep`, which cannot run on Windows, and rare race-retry branches.
 
 Run the allocation benchmarks (BenchmarkDotNet with `MemoryDiagnoser`) with:
 

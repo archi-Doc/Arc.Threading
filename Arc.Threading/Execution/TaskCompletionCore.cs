@@ -1,6 +1,5 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using System.Threading;
 using System.Threading.Tasks;
 
 namespace Arc.Threading;
@@ -15,27 +14,13 @@ namespace Arc.Threading;
 /// </remarks>
 public class TaskCompletionCore : ExecutionCore
 {
-    private static readonly TaskCompletionSource CompletedMarker = new(); // Records completion before the first read; its task is never exposed.
-
-    private TaskCompletionSource? completionSource; // Created on first read, or CompletedMarker if completed before any read.
+    private LazyTaskCompletion completion;
 
     /// <summary>
     /// Gets the task that is completed when <see cref="SetCompleted"/> is called.
     /// </summary>
     /// <remarks>The task is created on first read. Continuations registered before completion run asynchronously.</remarks>
-    public Task CompletionTask
-    {
-        get
-        {
-            var source = Volatile.Read(ref this.completionSource);
-            if (source is null || ReferenceEquals(source, CompletedMarker))
-            {
-                source = this.CreateCompletionSource(source);
-            }
-
-            return source.Task;
-        }
-    }
+    public Task CompletionTask => this.completion.GetTask();
 
     // public override bool IsTerminated => !this.CompletionSource.Task.IsCompleted;
 
@@ -58,35 +43,5 @@ public class TaskCompletionCore : ExecutionCore
     /// This method is thread-safe. If the task has already completed, this call has no effect.
     /// </remarks>
     public void SetCompleted()
-    {// Before the first read, only record the completion; the task is created when it is read.
-        var source = Interlocked.CompareExchange(ref this.completionSource, CompletedMarker, null);
-        if (source is not null && !ReferenceEquals(source, CompletedMarker))
-        {
-            source.TrySetResult();
-        }
-    }
-
-    private TaskCompletionSource CreateCompletionSource(TaskCompletionSource? comparand)
-    {
-        while (true)
-        {
-            var source = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (comparand is not null)
-            {// Completed before the first read.
-                source.SetResult();
-            }
-
-            var current = Interlocked.CompareExchange(ref this.completionSource, source, comparand);
-            if (ReferenceEquals(current, comparand))
-            {
-                return source;
-            }
-            else if (current is not null && !ReferenceEquals(current, CompletedMarker))
-            {
-                return current;
-            }
-
-            comparand = current; // Completed concurrently: retry from the marker.
-        }
-    }
+        => this.completion.SetCompleted();
 }

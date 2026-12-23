@@ -311,18 +311,28 @@ public class SemaphoreLock : ILockable, IAsyncLockable
     /// <summary>
     /// Releases the exclusive lock. The caller must hold the lock.
     /// </summary>
-    /// <remarks>Ownership is not checked: the lock is released regardless of which thread or task acquired it.</remarks>
+    /// <remarks>
+    /// Ownership is not checked: the lock is released regardless of which thread or task acquired it.<br/>
+    /// An interruption of the calling thread does not prevent the release; it is delivered at the thread's next blocking call.
+    /// </remarks>
     /// <exception cref="SynchronizationLockException">The lock is not held.</exception>
     public void Exit()
     {
-        lock (this.SyncObject)
-        {
+        var lockTaken = false;
+        var interrupted = false;
+        try
+        {// If an interrupt escaped here, the lock would stay held forever: callers release it once, usually in a finally block.
+            EnterUninterruptibly(this.SyncObject, ref lockTaken, ref interrupted);
             if (!Volatile.Read(ref this.entered))
             {
                 throw new SynchronizationLockException();
             }
 
             this.ReleaseNextWaiter();
+        }
+        finally
+        {
+            ExitAndRestoreInterrupt(this.SyncObject, lockTaken, interrupted);
         }
     }
 
@@ -344,6 +354,25 @@ public class SemaphoreLock : ILockable, IAsyncLockable
             {// Monitor.Enter is interruptible while contended; retry.
                 interrupted = true;
             }
+        }
+    }
+
+    /// <summary>
+    /// Releases a monitor acquired by <see cref="EnterUninterruptibly"/>, and restores the interruption it suppressed.
+    /// </summary>
+    /// <param name="syncObject">The monitor object.</param>
+    /// <param name="lockTaken"><see langword="true"/> if the monitor was acquired.</param>
+    /// <param name="interrupted"><see langword="true"/> if an interruption was suppressed.</param>
+    private static void ExitAndRestoreInterrupt(object syncObject, bool lockTaken, bool interrupted)
+    {
+        if (lockTaken)
+        {
+            Monitor.Exit(syncObject);
+        }
+
+        if (interrupted)
+        {// Deliver the interrupt at the next blocking call of this thread.
+            Thread.CurrentThread.Interrupt();
         }
     }
 
@@ -483,15 +512,7 @@ public class SemaphoreLock : ILockable, IAsyncLockable
             }
             finally
             {
-                if (lockTaken)
-                {
-                    Monitor.Exit(this.owner.SyncObject);
-                }
-
-                if (interrupted)
-                {// Deliver the interrupt at the next blocking call of this thread.
-                    Thread.CurrentThread.Interrupt();
-                }
+                ExitAndRestoreInterrupt(this.owner.SyncObject, lockTaken, interrupted);
             }
 
             if (removed)

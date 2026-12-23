@@ -294,7 +294,7 @@ public class ExecutionGroup : ExecutionCore
         Debug.Assert(child.parent == this);
 
         // Search from the end: short-lived executions are usually the most recently added ones.
-        this.childrenList.RemoveAt(this.childrenList.LastIndexOf(child));
+        ExecutionExtensions.RemoveLastReference(this.childrenList, child);
         this.ClearChildrenArrayInternal();
         child.parent = null;
     }

@@ -99,9 +99,10 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
     private readonly ExecutionContext? executionContext = ExecutionContext.Capture(); // The context of the main processing loop.
     private readonly JobProcessor? processJob;
     private readonly ObjectPool<TJob> freeJobs;
-    private readonly AsyncPulseEvent addEvent = new();
+    private readonly WorkerPulse addEvent = new();
     private TaskCompletionSource? concurrentTasksCompletion;
     private TaskCompletionSource? idleCompletion; // Completed when the worker becomes idle while a completion wait is pending.
+    private ConcurrentProcessor? concurrentProcessor; // Created when the first additional processor is started, and then reused.
     private int numberOfPendingJobs;
     private int numberOfTasks;
     private int numberOfConcurrentTasks;
@@ -552,7 +553,7 @@ Terminated:
         }
 
         // Do not flow the recruiting thread's context: jobs from other producers would observe its AsyncLocal values.
-        ThreadPool.UnsafeQueueUserWorkItem(static worker => worker.StartConcurrentProcessor(), this, preferLocal: false);
+        ThreadPool.UnsafeQueueUserWorkItem(this.concurrentProcessor ??= new(this), preferLocal: false);
     }
 
     private void StartConcurrentProcessor()
@@ -667,5 +668,21 @@ Terminated:
                 this.NotifyIfIdle();
             }
         }
+    }
+
+    /// <summary>
+    /// Starts an additional processor on the thread pool. One stateless instance per worker serves every start.
+    /// </summary>
+    private sealed class ConcurrentProcessor : IThreadPoolWorkItem
+    {
+        private readonly ReusableJobWorker<TJob> worker;
+
+        public ConcurrentProcessor(ReusableJobWorker<TJob> worker)
+        {
+            this.worker = worker;
+        }
+
+        public void Execute()
+            => this.worker.StartConcurrentProcessor();
     }
 }

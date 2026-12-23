@@ -71,10 +71,11 @@ public sealed class DelayedTaskExecutor
             return false;
         }
 
+        // Full fence: a run that this request is coalesced into must see everything written before the request (pairs with RunAsync).
+        Interlocked.MemoryBarrier();
         while (true)
         {
-            var current = Volatile.Read(ref this.state);
-            switch (current)
+            switch (Volatile.Read(ref this.state))
             {
                 case Idle:
                     if (Interlocked.CompareExchange(ref this.state, Waiting, Idle) == Idle)
@@ -85,10 +86,6 @@ public sealed class DelayedTaskExecutor
 
                     break;
 
-                case Waiting:
-                    // Already scheduled. Coalesce requests during the delay.
-                    return false;
-
                 case Running:
                     // Schedule one more execution after the current one completes.
                     if (Interlocked.CompareExchange(ref this.state, RerunRequested, Running) == Running)
@@ -98,12 +95,10 @@ public sealed class DelayedTaskExecutor
 
                     break;
 
-                case RerunRequested:
-                    // Already requested. Coalesce additional requests during execution.
-                    return false;
-
                 default:
-                    throw new InvalidOperationException("Invalid executor state.");
+                    // Waiting: already scheduled. Coalesce requests during the delay.
+                    // RerunRequested: already requested. Coalesce additional requests during execution.
+                    return false;
             }
         }
     }
@@ -120,7 +115,8 @@ public sealed class DelayedTaskExecutor
                 await Task.Delay(this.delay, this.cancellationToken).ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
 
                 // Only this loop can change the Waiting state; requests during the delay are coalesced.
-                Volatile.Write(ref this.state, Running);
+                // Full fence: the state must be visible before the action reads what those requests wrote.
+                Interlocked.Exchange(ref this.state, Running);
 
                 await this.action(this.cancellationToken).ConfigureAwait(false);
 

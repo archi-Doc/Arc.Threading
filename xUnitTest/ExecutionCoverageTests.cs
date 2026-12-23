@@ -542,6 +542,26 @@ public class ExecutionCoverageTests
     }
 
     [Fact]
+    public void DisposalByAFinalizerDoesNotTouchManagedState()
+    {
+        using var root = new ExecutionRoot();
+        using var group = new ExecutionGroup(root);
+        var core = new FinalizableCore(group);
+        core.DisposeUnmanaged();
+        Assert.True(core.IsDisposed);
+        Assert.False(core.IsCancellationRequested);
+        Assert.Same(group, core.Parent);
+
+        core.Dispose(); // Has no effect after the first disposal.
+        Assert.False(core.IsCancellationRequested);
+        Assert.Same(group, core.Parent);
+
+        group.Dispose(); // The group still terminates and detaches it.
+        Assert.True(core.IsCancellationRequested);
+        Assert.Null(core.Parent);
+    }
+
+    [Fact]
     public async Task DisposingTheRootTerminatesBaseIndependentAndUnitServices()
     {
         using var root = new ExecutionRoot();
@@ -706,6 +726,17 @@ public class ExecutionCoverageTests
                 return false;
             }
         }
+    }
+
+    private sealed class FinalizableCore : ExecutionCore
+    {
+        public FinalizableCore(ExecutionGroup parent)
+            : base(parent)
+        {
+        }
+
+        public void DisposeUnmanaged()
+            => this.Dispose(false); // What a finalizer of a derived type calls.
     }
 
     private sealed class SignalCore : ExecutionCore

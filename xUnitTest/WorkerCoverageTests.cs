@@ -661,6 +661,35 @@ public class WorkerCoverageTests
         Assert.All(observed, value => Assert.Equal("ctor", value));
     }
 
+    [Fact]
+    public async Task AdditionalProcessorsRunWithoutACapturedContext()
+    {
+        using var root = new ExecutionRoot();
+        using var barrier = new Barrier(2);
+        var overlapped = 0;
+        ReusableJobWorker<ReusableTaskJob> worker;
+        using (ExecutionContext.SuppressFlow())
+        {// There is no context to capture while the flow is suppressed.
+            worker = new(root, (_, _) =>
+            {
+                if (barrier.SignalAndWait(TimeSpan.FromSeconds(5)))
+                {// Two jobs overlap only if an additional processor was started.
+                    Interlocked.Increment(ref overlapped);
+                }
+            }) { MaxConcurrentTasks = 2 };
+        }
+
+        using (worker)
+        {
+            var jobs = new[] { worker.Rent(), worker.Rent() };
+            worker.Add(jobs[0]);
+            worker.Add(jobs[1]);
+            await Task.WhenAll(jobs.Select(x => x.Task)).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.All(jobs, x => Assert.Equal(ReusableJobState.Completed, x.State));
+            Assert.Equal(2, overlapped);
+        }
+    }
+
     [Theory]
     [InlineData(1)]
     [InlineData(4)]

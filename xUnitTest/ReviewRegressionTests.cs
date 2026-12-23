@@ -106,17 +106,75 @@ public class ReviewRegressionTests
         var waiter = finiteTimeout ? mutex.EnterAsync(TimeSpan.FromSeconds(30), source.Token) : mutex.EnterAsync(source.Token);
         Assert.False(waiter.IsCompleted);
 
-        Exception? cancelException = null;
+        InterruptWhileBlockedInside(mutex, source.Cancel);
+        Assert.False(await waiter.WaitAsync(WaitLimit));
+        Assert.True(mutex.IsLocked);
+        mutex.Exit();
+        Assert.False(mutex.IsLocked);
+        Assert.True(mutex.TryEnter());
+        mutex.Exit();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InterruptOnTheReleasingThreadDoesNotLoseTheRelease(bool useScope)
+    {
+        var mutex = new SemaphoreLock();
+        var scope = mutex.EnterScope();
+        var waiter = mutex.EnterAsync();
+        Assert.False(waiter.IsCompleted);
+
+        InterruptWhileBlockedInside(mutex, useScope ? scope.Dispose : mutex.Exit);
+        Assert.True(await waiter.WaitAsync(WaitLimit)); // The ownership was transferred.
+        Assert.True(mutex.IsLocked);
+        mutex.Exit();
+        Assert.False(mutex.IsLocked);
+        Assert.Throws<SynchronizationLockException>(mutex.Exit);
+        Assert.True(mutex.TryEnter());
+        mutex.Exit();
+    }
+
+    [Fact]
+    public void RemovalIdentifiesExecutionsByReference()
+    {
+        using var root = new ExecutionRoot();
+        using var group = new ExecutionGroup(root);
+        using var other = new ExecutionGroup(root);
+        var stack = new ExecutionStack(root);
+        var cores = Enumerable.Range(0, 3).Select(_ => new EqualCore(group)).ToArray();
+        Assert.All(cores, x => Assert.True(stack.TryPush(x)));
+        Assert.True(cores[0].Equals(cores[2]));
+
+        cores[0].Dispose();
+        Assert.Equal(2, group.ChildCount);
+        Assert.Same(cores[1], group.GetChildren()[0]);
+        Assert.Same(cores[2], group.GetChildren()[1]);
+        Assert.Equal(2, stack.Count);
+        Assert.Same(cores[1], stack.FirstCore);
+        Assert.Same(cores[2], stack.LastCore);
+
+        cores[1].Parent = other;
+        Assert.Same(cores[2], Assert.Single(group.GetChildren()));
+        Assert.Same(cores[1], Assert.Single(other.GetChildren()));
+        cores[1].Dispose();
+        Assert.Same(cores[2], stack.FirstCore);
+        Assert.Same(cores[2], stack.LastCore);
+    }
+
+    private static void InterruptWhileBlockedInside(SemaphoreLock mutex, Action action)
+    {
+        Exception? actionException = null;
         var interruptObserved = false;
         var thread = new Thread(() =>
         {
             try
             {
-                source.Cancel();
+                action();
             }
             catch (Exception exception)
             {
-                cancelException = exception;
+                actionException = exception;
             }
 
             try
@@ -127,10 +185,10 @@ public class ReviewRegressionTests
             {
                 interruptObserved = true;
             }
-        });
+        }) { IsBackground = true };
 
         lock (mutex)
-        {// SemaphoreLock synchronizes on itself, so this blocks the canceling thread inside the lock's cancellation handling.
+        {// SemaphoreLock synchronizes on itself, so this blocks the action inside the lock.
             thread.Start();
             Assert.True(SpinWait.SpinUntil(() => (thread.ThreadState & ThreadState.WaitSleepJoin) != 0, WaitLimit));
             thread.Interrupt();
@@ -138,14 +196,22 @@ public class ReviewRegressionTests
         }
 
         Assert.True(thread.Join(WaitLimit));
-        Assert.Null(cancelException);
+        Assert.Null(actionException);
         Assert.True(interruptObserved);
-        Assert.False(await waiter.WaitAsync(WaitLimit));
-        Assert.True(mutex.IsLocked);
-        mutex.Exit();
-        Assert.False(mutex.IsLocked);
-        Assert.True(mutex.TryEnter());
-        mutex.Exit();
+    }
+
+    private sealed class EqualCore : ExecutionCore
+    {
+        public EqualCore(ExecutionGroup parent)
+            : base(parent)
+        {
+        }
+
+        public override bool Equals(object? obj)
+            => obj is EqualCore;
+
+        public override int GetHashCode()
+            => 0;
     }
 
     private sealed class GuardedThreadCore : ThreadCore

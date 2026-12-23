@@ -403,6 +403,27 @@ public class CoreLifecycleTests
     }
 
     [Fact]
+    public async Task LongRunningTaskFactoryReturnsACompletedTaskForATerminatedCore()
+    {
+        using var root = new ExecutionRoot();
+        var calls = 0;
+        using var core = new ManualTaskCore(root, ExecutionCoreOptions.DelayedStart);
+        core.RequestTermination();
+        var task = core.CreateTask(() =>
+        {
+            Interlocked.Increment(ref calls);
+            return Task.CompletedTask;
+        });
+        Assert.True(task.IsCompletedSuccessfully);
+
+        core.InitializeTask(task);
+        core.SendSignal(ExecutionSignal.Start); // Does not try to start the completed task.
+        Assert.True(core.IsDisposed);
+        Assert.True(await core.WaitForTerminationAsync(WaitTimeout));
+        Assert.Equal(0, calls);
+    }
+
+    [Fact]
     public async Task RepeatedLongRunningTaskFactoryCallsCreateIndependentTasks()
     {
         using var root = new ExecutionRoot();
