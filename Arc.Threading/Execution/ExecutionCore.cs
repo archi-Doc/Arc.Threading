@@ -119,13 +119,9 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
                     }
                 }
 
-                if (value is null)
+                this.parent?.RemoveChildInternal(this);
+                if (value is not null)
                 {
-                    this.parent?.RemoveChildInternal(this);
-                }
-                else
-                {
-                    this.parent?.RemoveChildInternal(this);
                     value.AddChildInternal(this);
                     terminateImmediately = value.IsTerminated;
                 }
@@ -333,24 +329,13 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
             return true;
         }
 
-        try
-        {
-            if (!cancellationToken.CanBeCanceled || cancellationToken == internalToken)
-            {
-                await Task.Delay(delay, internalToken).ConfigureAwait(false);
-            }
-            else
-            {
-                using var linkedSource = CancellationTokenSource.CreateLinkedTokenSource(internalToken, cancellationToken);
-                await Task.Delay(delay, linkedSource.Token).ConfigureAwait(false);
-            }
+        var needsLink = cancellationToken.CanBeCanceled && cancellationToken != internalToken;
+        using var linkedSource = needsLink ? CancellationTokenSource.CreateLinkedTokenSource(internalToken, cancellationToken) : null;
 
-            return true;
-        }
-        catch (OperationCanceledException)
-        {
-            return false;
-        }
+        // Cancellation is an expected result, so read it from the task status instead of throwing and catching an exception.
+        var delayTask = Task.Delay(delay, linkedSource?.Token ?? internalToken);
+        await delayTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        return delayTask.IsCompletedSuccessfully;
     }
 
     /// <summary>
@@ -447,10 +432,7 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
                     timer.Period = interval;
                 }
 
-                if (!await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    return false;
-                }
+                await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false); // Always true: the timer is disposed only below.
             }
         }
         catch (OperationCanceledException)

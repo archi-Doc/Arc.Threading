@@ -351,7 +351,8 @@ using (await mutex.EnterScopeAsync())
 ## Performance and allocation notes
 
 - Allocation-free paths: consuming a retained pulse, uncontended `SemaphoreLock.EnterAsync()` and `EnterScopeAsync()` (one cached task per lock), `TryDelay()` that returns immediately (zero delay or already canceled), `WaitForTerminationAsync()` on a target that has already terminated, `FindChild()`, and `GetChildren()` while membership is unchanged. `TaskCompletionCore` and `TaskCompletionGroup` create their completion source only when `CompletionTask` is first read.
-- Pending waits allocate. A cancelable wait adds a token registration, and a timed pulse wait also rents a pooled `CancellationTokenSource`. `SemaphoreLock.EnterAsync(ct)` registers directly on the token, without a timer or an async state machine.
+- Pending waits allocate. A cancelable wait adds a token registration, and a timed pulse or lock wait also rents a pooled `CancellationTokenSource`. `SemaphoreLock.EnterAsync(timeout, ct)` registers directly on the tokens, without an async state machine.
+- `TryDelay()` reports cancellation from the task status, without throwing and catching an exception internally.
 - `WaitForTerminationAsync()` polls every 10 ms using one `PeriodicTimer` per call, so expect up to about 10 ms of latency.
 - Each running `TaskCore`, including each worker, occupies a dedicated thread that hosts its asynchronous delegate. Use one worker for a large stream of jobs instead of one core per job.
 - Workers use pooled async state machines for job processing, start additional processors without capturing the caller's context, and wake `WaitForCompletionAsync()` by event instead of polling.
@@ -402,7 +403,7 @@ The test project uses Microsoft.Testing.Platform (selected in `global.json`) and
 
 Tests cover execution ownership and shutdown, delayed startup, worker concurrency and pooling, lock interruption and contention, cancellation races, and allocation-sensitive operations. Coverage percentages describe executed lines and branches; they do not prove the absence of concurrency bugs.
 
-The 2026-10-15 Windows x64 Release run passed 183 tests: line coverage was 94.81% (1,170/1,234) and branch coverage was 94.77% (634/669). Before this review, 96 tests covered 93.22% of lines and 92.87% of branches. Remaining gaps are mainly the Unix and fallback paths of `MicroSleep`, which cannot run on Windows, and rare race-retry branches.
+The 2026-12-23 Windows x64 Release run passed 194 tests: line coverage was 95.7% and branch coverage was 96.2%. Remaining gaps are mainly the Unix and fallback paths of `MicroSleep`, which cannot run on Windows, and rare race-retry branches.
 
 Run the allocation benchmarks (BenchmarkDotNet with `MemoryDiagnoser`) with:
 

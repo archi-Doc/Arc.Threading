@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 
 namespace Arc.Threading;
 
@@ -176,7 +177,9 @@ public class ExecutionStack
 
     internal void RemoveInternal(ExecutionCore core)
     {
+        Debug.Assert(core.Stack == this);
+
         core.Stack = null;
-        this.list.Remove(core);
+        this.list.RemoveAt(this.list.LastIndexOf(core)); // The most recently pushed execution is usually removed first.
     }
 }

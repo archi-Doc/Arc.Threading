@@ -160,8 +160,14 @@ public class ThreadCore : ExecutionCore
             thread.Start(this);
         }
         catch
-        {// A failed Thread.Start leaves the thread unstarted, so a later Start signal may retry.
-            Interlocked.CompareExchange(ref this.state, StateCreated, StateStarted);
+        {
+            // Allow a later Start signal to retry only while the thread is still unstarted.
+            // A thread that was started directly keeps the started state, so IsTerminated waits for its actual exit.
+            if ((thread.ThreadState & ThreadState.Unstarted) != 0)
+            {
+                Volatile.Write(ref this.state, StateCreated);
+            }
+
             throw;
         }
     }
