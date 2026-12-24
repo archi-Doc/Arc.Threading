@@ -11,24 +11,24 @@ using System.Threading.Tasks;
 namespace Arc.Threading;
 
 /// <summary>
-/// Provides cancellation-aware delays and conversions between <see cref="CancellationToken"/> and <see cref="ExecutionCore"/>.
+/// Provides <c>Task.TryDelay</c> and conversions between <see cref="CancellationToken"/> and <see cref="ExecutionCore"/>.
 /// </summary>
 public static class ExecutionExtensions
 {
     extension(Task)
     {
         /// <summary>
-        /// Asynchronously waits for the specified duration.
+        /// Waits for the specified time, and returns <see langword="false"/> on cancellation instead of throwing. Call it as <c>Task.TryDelay(...)</c>.
         /// </summary>
-        /// <param name="delay">The duration to wait, or <see cref="Timeout.InfiniteTimeSpan"/> to wait until canceled.</param>
-        /// <param name="cancellationToken">The cancellation token used to cancel the delay.</param>
+        /// <param name="delay">The time to wait, or <see cref="Timeout.InfiniteTimeSpan"/> to wait until canceled.</param>
+        /// <param name="cancellationToken">A token that ends the wait.</param>
         /// <returns>
-        /// A task that returns <see langword="true"/> if the delay elapsed successfully;
-        /// otherwise, <see langword="false"/> if the delay was canceled.
+        /// <see langword="true"/> if the time elapsed; <see langword="false"/> if <paramref name="cancellationToken"/> was canceled.
         /// </returns>
         /// <exception cref="ArgumentOutOfRangeException">
         /// <paramref name="delay"/> is negative other than <see cref="Timeout.InfiniteTimeSpan"/>, or exceeds the range supported by <see cref="Task.Delay(TimeSpan)"/>.
         /// </exception>
+        /// <remarks>Inside an execution, prefer <see cref="ExecutionCore.TryDelay(TimeSpan, CancellationToken)"/>, which also observes its termination.</remarks>
         public static async Task<bool> TryDelay(TimeSpan delay, CancellationToken cancellationToken = default)
         {
             var delayTask = Task.Delay(delay, cancellationToken);
@@ -37,19 +37,19 @@ public static class ExecutionExtensions
         }
 
         /// <summary>
-        /// Asynchronously waits for the specified number of milliseconds.
+        /// Waits for the specified time, and returns <see langword="false"/> on cancellation instead of throwing. Call it as <c>Task.TryDelay(...)</c>.
         /// </summary>
         /// <param name="millisecondsDelay">
-        /// The number of milliseconds to wait, or <see cref="Timeout.Infinite"/> to wait indefinitely.
+        /// The number of milliseconds to wait, or <see cref="Timeout.Infinite"/> to wait until canceled.
         /// </param>
-        /// <param name="cancellationToken">The cancellation token used to cancel the delay.</param>
+        /// <param name="cancellationToken">A token that ends the wait.</param>
         /// <returns>
-        /// A task that returns <see langword="true"/> if the delay elapsed successfully;
-        /// otherwise, <see langword="false"/> if the delay was canceled.
+        /// <see langword="true"/> if the time elapsed; <see langword="false"/> if <paramref name="cancellationToken"/> was canceled.
         /// </returns>
         /// <exception cref="ArgumentOutOfRangeException">
         /// <paramref name="millisecondsDelay"/> is less than <see cref="Timeout.Infinite"/>.
         /// </exception>
+        /// <remarks>Inside an execution, prefer <see cref="ExecutionCore.TryDelay(int, CancellationToken)"/>, which also observes its termination.</remarks>
         public static async Task<bool> TryDelay(int millisecondsDelay, CancellationToken cancellationToken = default)
         {
             var delayTask = Task.Delay(millisecondsDelay, cancellationToken);
@@ -59,16 +59,15 @@ public static class ExecutionExtensions
     }
 
     /// <summary>
-    /// Attempts to extract an execution instance from a <see cref="CancellationToken"/>.
+    /// Gets the execution that a cancellation token belongs to, as the specified type.
     /// </summary>
-    /// <typeparam name="TExecution">
-    /// The execution type to extract. Must derive from <see cref="ExecutionCore"/>.
-    /// </typeparam>
-    /// <param name="cancellationToken">The token to inspect.</param>
+    /// <typeparam name="TExecution">The execution type to get.</typeparam>
+    /// <param name="cancellationToken">A token, normally one obtained from <see cref="ExecutionCore.CancellationToken"/>.</param>
     /// <returns>
-    /// The execution that is the source of the token when it is a <typeparamref name="TExecution"/>; otherwise, <see langword="null"/>,
-    /// including for <see cref="CancellationToken.None"/> and tokens from other sources such as linked token sources.
+    /// The execution if it is the source of the token and is a <typeparamref name="TExecution"/>; otherwise, <see langword="null"/>.
+    /// Linked tokens and <see cref="CancellationToken.None"/> also give <see langword="null"/>.
     /// </returns>
+    /// <remarks>Use it to reach the current execution in a method that receives only a <see cref="CancellationToken"/>.</remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static TExecution? AsExecution<TExecution>(this CancellationToken cancellationToken)
         where TExecution : ExecutionCore
@@ -79,11 +78,12 @@ public static class ExecutionExtensions
     }
 
     /// <summary>
-    /// Attempts to extract an <see cref="ExecutionCore"/> from a <see cref="CancellationToken"/>.
+    /// Gets the execution that a cancellation token belongs to.
     /// </summary>
-    /// <param name="cancellationToken">The token to inspect.</param>
+    /// <param name="cancellationToken">A token, normally one obtained from <see cref="ExecutionCore.CancellationToken"/>.</param>
     /// <returns>
-    /// The extracted <see cref="ExecutionCore"/> when available; otherwise, <see langword="null"/>.
+    /// The execution if it is the source of the token; otherwise, <see langword="null"/>.
+    /// Linked tokens and <see cref="CancellationToken.None"/> also give <see langword="null"/>.
     /// </returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ExecutionCore? AsExecutionCore(this CancellationToken cancellationToken)
@@ -142,10 +142,10 @@ public static class ExecutionExtensions
     }*/
 
     /// <summary>
-    /// Converts an <see cref="ExecutionCore"/> instance to a <see cref="CancellationToken"/>.
+    /// Gets the cancellation token of an execution. This is the same token as <see cref="ExecutionCore.CancellationToken"/>.
     /// </summary>
-    /// <param name="executionCore">The execution instance to convert.</param>
-    /// <returns>A token whose source is <paramref name="executionCore"/>; it is canceled when termination of the execution is requested.</returns>
+    /// <param name="executionCore">The execution.</param>
+    /// <returns>A token that is canceled when termination of the execution is requested.</returns>
     /// <remarks>Unlike <see cref="CancellationTokenSource.Token"/>, this method does not throw after the execution is disposed.</remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static CancellationToken ToCancellationToken(this ExecutionCore executionCore)

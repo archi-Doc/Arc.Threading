@@ -12,12 +12,23 @@ using Microsoft.Win32.SafeHandles;
 namespace Arc.Threading;
 
 /// <summary>
-/// Sleeps for a duration specified in microseconds using platform timers. Not thread-safe.
+/// Blocks a thread for a time specified in microseconds, using a high-resolution timer of the operating system.
 /// </summary>
 /// <remarks>
-/// Dispose the instance when it is no longer needed.
-/// In <see cref="MicroSleepMode.TimeBeginPeriod"/> mode, it raises the system-wide timer resolution to 1 ms until it is disposed or finalized.
+/// <para>
+/// Create one instance per thread and reuse it, because an instance is not thread-safe. Dispose it when it is no longer needed.
+/// The actual precision depends on the operating system.
+/// </para>
+/// <para>
+/// In <see cref="MicroSleepMode.TimeBeginPeriod"/> mode, the instance keeps the system timer resolution at 1 ms until it is disposed or finalized.
+/// </para>
 /// </remarks>
+/// <example>
+/// <code>
+/// using var sleeper = new MicroSleep();
+/// sleeper.Sleep(500); // 0.5 ms
+/// </code>
+/// </example>
 public class MicroSleep : IDisposable
 {
     private struct Timespec
@@ -108,7 +119,7 @@ public class MicroSleep : IDisposable
     #region FieldAndProperty
 
     /// <summary>
-    /// Gets the sleep method used by this instance, or <see cref="MicroSleepMode.Disposed"/> after disposal.
+    /// Gets the sleep method selected for this instance, or <see cref="MicroSleepMode.Disposed"/> after disposal.
     /// </summary>
     public MicroSleepMode CurrentMode { get; private set; }
 
@@ -118,10 +129,12 @@ public class MicroSleep : IDisposable
     #endregion
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="MicroSleep"/> class.<br/>
-    /// Uses nanosleep on non-Windows platforms, or a high-resolution waitable timer on Windows.
-    /// If the timer cannot be created, falls back to <see cref="MicroSleepMode.TimeBeginPeriod"/>.
+    /// Initializes a new instance of the <see cref="MicroSleep"/> class and selects the sleep method for the current platform.
     /// </summary>
+    /// <remarks>
+    /// Uses nanosleep on non-Windows platforms and a high-resolution waitable timer on Windows.
+    /// If the timer is not available, falls back to <see cref="MicroSleepMode.TimeBeginPeriod"/>.
+    /// </remarks>
     public MicroSleep()
     {
         if (!OperatingSystem.IsWindows())
@@ -147,13 +160,13 @@ public class MicroSleep : IDisposable
     }
 
     /// <summary>
-    /// Blocks the calling thread for the specified number of microseconds. Actual scheduling precision depends on the platform.
+    /// Blocks the calling thread for the specified time.
     /// </summary>
     /// <param name="microseconds">The number of microseconds to sleep. 0 returns immediately.</param>
-    /// <remarks>In <see cref="MicroSleepMode.TimeBeginPeriod"/> mode, the duration is rounded up to whole milliseconds.</remarks>
+    /// <remarks>In <see cref="MicroSleepMode.TimeBeginPeriod"/> mode, the time is rounded up to whole milliseconds.</remarks>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="microseconds"/> is negative.</exception>
     /// <exception cref="ObjectDisposedException">This instance has been disposed.</exception>
-    /// <exception cref="Win32Exception">The native sleep operation fails.</exception>
+    /// <exception cref="Win32Exception">The native sleep function failed.</exception>
     public void Sleep(int microseconds)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(microseconds);
@@ -181,7 +194,7 @@ public class MicroSleep : IDisposable
     }
 
     /// <summary>
-    /// Releases the waitable timer or the timer-resolution request. Further calls to <see cref="Sleep(int)"/> throw <see cref="ObjectDisposedException"/>.
+    /// Releases the native timer. Later calls to <see cref="Sleep(int)"/> throw <see cref="ObjectDisposedException"/>.
     /// </summary>
     public void Dispose()
     {

@@ -2,116 +2,152 @@
 
 ![NuGet](https://img.shields.io/nuget/v/Arc.Threading) ![Build and Test](https://github.com/archi-Doc/Arc.Threading/workflows/Build%20and%20Test/badge.svg)
 
-Arc.Threading is a .NET 11 library for managing the lifetime of threads and tasks. It arranges threads, tasks, and groups in a cancellable tree, so you can start, signal, terminate, and await whole subtrees. It also provides a pooled job worker and small synchronization primitives designed for low allocation.
+Arc.Threading is a .NET library that gives background work a clear lifetime. Threads, tasks, and groups form a tree, so you can stop and wait for one operation, a group, or the whole application in the same way. It also provides a job worker that reuses job objects, a lock that works across `await`, and other small primitives with few allocations.
 
+- [Overview](#overview)
 - [Quick start](#quick-start)
-- [Execution trees](#execution-trees)
-  - [Execution types](#execution-types)
-  - [Ownership and groups](#ownership-and-groups)
-  - [Startup and signals](#startup-and-signals)
-  - [Termination and completion](#termination-and-completion)
-  - [Disposal](#disposal)
-- [Execution stacks](#execution-stacks)
-- [Reusable jobs](#reusable-jobs)
-  - [Worker](#worker)
-  - [Job types](#job-types)
-  - [Job lifecycle](#job-lifecycle)
-  - [Waiting for jobs](#waiting-for-jobs)
-  - [Concurrency and threading](#concurrency-and-threading)
-  - [Pooling rules](#pooling-rules)
-- [Pulse events](#pulse-events)
-- [Locks](#locks)
-- [Other utilities](#other-utilities)
-- [Performance and allocation notes](#performance-and-allocation-notes)
-- [Upgrade notes](#upgrade-notes)
-- [NativeAOT](#nativeaot)
-- [Build, test, and coverage](#build-test-and-coverage)
+- [Features](#features): [Execution tree](#execution-tree) · [Execution stack](#execution-stack) · [Reusable jobs](#reusable-jobs) · [Locks](#locks) · [Pulse event](#pulse-event) · [Other utilities](#other-utilities)
+- [Important notes](#important-notes)
+- [Other information](#other-information): [Performance](#performance) · [Upgrading](#upgrading) · [NativeAOT](#nativeaot) · [Build and test](#build-and-test) · [License](#license)
+
+## Overview
+
+| To do this | Use |
+| --- | --- |
+| Create the tree that owns all work, usually one per application | `ExecutionRoot` |
+| Run an asynchronous loop or a long operation | `TaskCore`, or derive from `TaskCore<TSelf>` |
+| Run blocking work on its own thread | `ThreadCore` |
+| Stop, wait for, or signal several executions together | `ExecutionGroup` |
+| Represent an operation that other code marks as completed | `TaskCompletionCore` |
+| Find and cancel the most recent of nested operations | `ExecutionStack` |
+| Process many small jobs with few allocations | `ReusableJobWorker<TJob>` |
+| Hold an exclusive lock across `await` | `SemaphoreLock` |
+| Wake one processing loop | `AsyncPulseEvent` |
+| Combine a burst of requests into one delayed run | `DelayedTaskExecutor` |
+| Skip a request while the previous one is running | `SingleTask` |
+| Share one running operation among callers | `UniqueWork` |
+| Sleep for microseconds | `MicroSleep` |
+
+- **Requirements**: .NET 11. All types are in the `Arc.Threading` namespace.
+- **Reference**: every public member has XML documentation with its exact behavior, exceptions, and examples.
 
 ## Quick start
-
-Install the package in a .NET 11 project:
 
 ```sh
 dotnet add package Arc.Threading
 ```
 
-Create a root, attach work, then request and await shutdown (a top-level program with implicit usings):
+Create a root, attach work to it, and stop it. The samples in this document assume implicit usings.
 
 ```csharp
 using Arc.Threading;
 
 using var root = new ExecutionRoot();
 
-// Starts immediately on a dedicated long-running task.
-_ = new TaskCore(root, async core =>
+_ = new TaskCore(root, async core => // Starts immediately.
 {
-    while (await core.TryDelay(100)) // false once termination is requested
+    while (await core.TryDelay(100)) // false once termination is requested.
     {
         Console.WriteLine("Working");
     }
 });
 
 await Task.Delay(500);
-root.RequestTermination();            // Cancel the work attached to the root.
-await root.WaitForTerminationAsync(); // Wait until it has exited.
+root.RequestTermination(); // 1. Ask all work under the root to stop.
+await root.WaitForTerminationAsync(); // 2. Wait until it has exited.
 ```
 
-Termination is cooperative: delegates must check `CanContinue` or observe their cancellation token. `Dispose()` requests termination but does not wait, so await shutdown before disposing the root or resources that the work uses. Disposing the root terminates everything left in the tree.
+There are three rules to remember:
 
-## Execution trees
+1. **Termination is cooperative.** Work must check `core.CanContinue`, use `core.TryDelay()`, or pass `core.CancellationToken` to the methods it calls.
+2. **Request, wait, then dispose.** `RequestTermination()` and `Dispose()` do not wait for running work.
+3. **Handle exceptions inside the work.** The tree does not report them.
 
-A tree starts at an `ExecutionRoot`. Every execution belongs to one root and has at most one parent group. Termination requests, waits, and signals flow down the tree.
-
-### Execution types
-
-| Type | Purpose |
-| --- | --- |
-| `ExecutionCore` | A cancellable node derived from `CancellationTokenSource`. An instance of exactly this type disposes itself when terminated. |
-| `ExecutionGroup` | A container for child executions, with no thread or task of its own. |
-| `ExecutionRoot` | The tree root. It owns `BaseGroup` and `IndependentGroup`, which are both independent. |
-| `ThreadCore` | Runs an `Action<ThreadCore>` on a dedicated foreground thread. |
-| `TaskCore` / `TaskCore<TSelf>` | Runs an asynchronous delegate on a dedicated long-running task. The generic form passes the derived instance as `TSelf`. |
-| `TaskCompletionCore` | A core with a `CompletionTask` that completes when `SetCompleted()` is called. |
-| `TaskCompletionGroup` | A group with a `CompletionTask`. It always belongs to an [execution stack](#execution-stacks). |
-| `ReusableJobWorker<TJob>` | A `TaskCore` that processes pooled jobs. See [Reusable jobs](#reusable-jobs). |
-
-| `ExecutionCoreOptions` | Effect on thread/task cores |
-| --- | --- |
-| `None` | Start immediately. Dispose the core when its delegate exits, or when a start is skipped because the core was already canceled. |
-| `DelayedStart` | Do not start until `ExecutionSignal.Start` is received. |
-| `NoDisposeOnCompletion` | Never dispose the core automatically. |
-
-`TerminationOptions.None` (the default) skips independent descendants; `TerminationOptions.IncludeIndependent` includes them.
-
-### Ownership and groups
-
-- Constructors attach the new execution to `parent`. A disposed parent throws `ObjectDisposedException`. Work attached to a terminated parent is terminated immediately.
-- `IsIndependent` (a constructor argument or property) makes recursive termination and waiting skip that execution and its subtree unless `IncludeIndependent` is set. Requests made directly on it still apply, and signals still reach it.
-- `GetOrAddGroup(isIndependent, name)` returns the direct child group with that name (ordinal comparison), or creates it. It throws `InvalidOperationException` if the existing group has a different independence setting. The returned group may already be terminated; dispose it so that the next call creates a new one. `ExecutionRoot.GetOrAddUnitGroup(name)` does the same for independent groups under `IndependentGroup`.
-- Set `Parent` or call `AddChild()` to move an execution within the same root. Self-parenting, cycles, and cross-root moves throw `InvalidOperationException`; disposed executions throw `ObjectDisposedException`. `Parent = null` detaches the execution, so ancestors no longer terminate or await it.
-- `FindChild(id)` and `TryGetChildCancellationToken(id, out token)` search direct children only. `GetChildren()` returns a cached snapshot; treat it as read-only. `ChildCount` is advisory while membership changes.
-- `Id` defaults to a process-wide unique, nonzero number (the root uses 0) and is reset to 0 on disposal. You can assign it, but uniqueness is then not enforced. `Name` is a display name.
-- `core.CancellationToken` (or `core.Token`) is a token whose source is the core itself. `token.AsExecutionCore()` and `token.AsExecution<T>()` recover the execution, or return `null` for any other token. `core.ToCancellationToken()` converts the other way.
-
-### Startup and signals
-
-Thread/task cores start as soon as they are constructed, unless `DelayedStart` is set. A derived core whose delegate reads fields set in its constructor should use the protected `delayStart` constructor and start itself when ready:
+A console application that runs until Ctrl+C:
 
 ```csharp
+using Arc.Threading;
+
+using var root = new ExecutionRoot();
+Console.CancelKeyPress += (_, e) =>
+{
+    e.Cancel = true; // Do not kill the process; let the work finish.
+    root.RequestTermination();
+};
+
+_ = new TaskCore(root, async core =>
+{
+    while (await core.TryDelay(1_000))
+    {
+        Console.WriteLine("Working");
+    }
+});
+
+await root.WaitForTerminationAsync(); // Returns when all work under the root has exited.
+```
+
+## Features
+
+### Execution tree
+
+Every execution is attached to a parent in its constructor. The parent is an `ExecutionRoot` or an `ExecutionGroup`.
+
+| Type | Description |
+| --- | --- |
+| `ExecutionCore` | The base class: a `CancellationTokenSource` with a parent, a name, and an ID. It has no work of its own. |
+| `ExecutionGroup` | A container of executions. |
+| `ExecutionRoot` | The top group. It contains `BaseGroup` and `IndependentGroup`. |
+| `TaskCore` | Runs a `Func<TaskCore, Task>` on a dedicated long-running task (a background thread). |
+| `TaskCore<TSelf>` | The same, but the delegate receives your derived class. |
+| `ThreadCore` | Runs an `Action<ThreadCore>` on a dedicated foreground thread, which keeps the process alive. |
+| `TaskCompletionCore` | Has a `CompletionTask` that completes when `SetCompleted()` is called. |
+| `TaskCompletionGroup` | The same for a group. It always belongs to an [execution stack](#execution-stack). |
+
+#### Common members
+
+| Member | Description |
+| --- | --- |
+| `RequestTermination(options)` | Cancels this execution and its descendants, and returns immediately. |
+| `WaitForTerminationAsync(timeout, options, ct)` | Waits for the work to exit. Returns `false` on timeout or cancellation. It does not request termination. |
+| `CanContinue` | `false` once termination is requested. |
+| `CancellationToken` | Canceled when termination is requested. |
+| `TryDelay(delay, ct)` | Returns `true` after the delay, or `false` as soon as termination is requested or `ct` is canceled. |
+| `IsTerminated` | Thread and task cores: the delegate has exited or will never run. Others: termination was requested. |
+| `SendSignal(signal)` | Sends `ExecutionSignal.Start`, or a notification for your own handler. |
+| `Parent`, `Name`, `Id`, `IsIndependent` | The position in the tree, a display name, a process-wide unique number, and the independence setting. |
+| `Dispose()` | Requests termination and removes the execution from the tree, without waiting. |
+
+`token.AsExecutionCore()` and `token.AsExecution<T>()` return the execution that a `CancellationToken` belongs to, or `null`. They let a method that receives only a token reach the current execution.
+
+#### Start
+
+Thread and task cores start in their constructor. `ExecutionCoreOptions` changes this:
+
+| Option | Description |
+| --- | --- |
+| `None` | Start immediately, and dispose the core when its delegate exits. |
+| `DelayedStart` | Start when `SendSignal(ExecutionSignal.Start)` is called on the core or on a group that contains it. |
+| `NoDisposeOnCompletion` | Never dispose the core automatically. |
+
+A derived class whose delegate uses its own fields must start *after* the fields are set:
+
+```csharp
+_ = new CounterCore(root, intervalMilliseconds: 100);
+
 sealed class CounterCore : TaskCore<CounterCore>
 {
+    private readonly int intervalMilliseconds;
+
     public CounterCore(ExecutionGroup parent, int intervalMilliseconds)
         : base(parent, Process, ExecutionCoreOptions.None, delayStart: true)
     {
-        this.IntervalMilliseconds = intervalMilliseconds;
-        this.SendSignal(ExecutionSignal.Start); // Fields are ready.
+        this.intervalMilliseconds = intervalMilliseconds;
+        this.SendSignal(ExecutionSignal.Start); // The fields are ready.
     }
-
-    public int IntervalMilliseconds { get; }
 
     private static async Task Process(CounterCore core)
     {
-        while (await core.TryDelay(core.IntervalMilliseconds))
+        while (await core.TryDelay(core.intervalMilliseconds))
         {
             Console.WriteLine("Tick");
         }
@@ -119,36 +155,38 @@ sealed class CounterCore : TaskCore<CounterCore>
 }
 ```
 
-- Pass `DelayedStart` when the owner decides when to start, then call `core.SendSignal(ExecutionSignal.Start)`. Sending `Start` to a group or the root starts every delayed core below it, including independent ones.
-- A core starts at most once; later `Start` signals are ignored.
-- If a core is canceled before it starts, `Start` abandons it (the delegate never runs) and disposes it unless `NoDisposeOnCompletion` is set. As a result, a non-delayed `TaskCore`, `ThreadCore`, or `ReusableJobWorker<TJob>` created under a terminated parent is disposed inside its constructor: `Parent` is `null` and `TaskCore.Task` is already completed. An instance of a derived type is not disposed there, because its own constructor has not run yet; it stays terminated until its owner disposes it. A delayed core that is canceled and never receives `Start` also stays in the tree, terminated, until it or an ancestor is disposed.
-- `ThreadCore` uses a foreground thread, which keeps the process alive until the delegate returns. For a background thread, create the core with `DelayedStart`, set `core.Thread.IsBackground = true`, then send `Start`.
-- Thread/task cores react only to `Start`. `Cancel` and `Terminate` are application-defined notifications with no built-in effect; call `RequestTermination()` to cancel.
-- Groups forward every signal to all current children, including independent ones. If a child throws, forwarding continues; afterwards a single exception is rethrown unchanged, and several are thrown as an `AggregateException`.
-- An `ExecutionSignalHandler` passed to the `ExecutionCore` or `TaskCompletionGroup` constructor, or to `ExecutionStack.PushNew()`, replaces `OnSignalReceived()`, including group forwarding. Derived types can override `OnSignalReceived()` instead; call the base method to keep `Start` handling and forwarding.
+- A core starts at most once. If it is canceled before it starts, its delegate never runs.
+- To change thread settings, create a `ThreadCore` with `DelayedStart`, set `core.Thread.IsBackground` or `core.Thread.Name`, and then send `Start`.
+- Only `Start` has a built-in effect. `ExecutionSignal.Cancel` and `Terminate` are notifications for your own code: override `OnSignalReceived()`, or pass an `ExecutionSignalHandler` to the constructor. Groups forward every signal to all children, but a handler on a group replaces the forwarding.
 
-For full control, a derived type can create its own task with the protected `TaskCore(parent, options)` constructor, `CreateLongRunningTask(core, Func<Task>)`, and `Initialize(task, startAutomatically)`.
+#### Groups
 
-### Termination and completion
+```csharp
+using var downloads = new ExecutionGroup(root, name: "Downloads");
+_ = new TaskCore(downloads, core => core.TryDelay(Timeout.Infinite));
+_ = new TaskCore(downloads, core => core.TryDelay(Timeout.Infinite));
 
-| Member | Behavior |
-| --- | --- |
-| `RequestTermination(options)` | Cancels this execution and its descendants (independent ones only with `IncludeIndependent`). Idempotent, and ignored after disposal. Work attached during the request is canceled too. Exceptions from cancellation callbacks are ignored. |
-| `CanContinue` | `false` once cancellation is requested. |
-| `IsTerminated` | Thread/task cores: the delegate has exited, or the core was canceled before it started. Other cores and groups: cancellation was requested. |
-| `WaitForTerminationAsync(timeout, options, ct)` | Returns `true` once the target has terminated, or `false` on timeout or cancellation. It does not request termination. |
-| `TryDelay(delay, ct)` | Returns `true` after the delay, or `false` as soon as this execution or `ct` is canceled. |
-| `SetCompleted()` | Completes the `CompletionTask` of a completion core or group. Completion and termination are independent. |
+downloads.RequestTermination(); // Stops only this group.
+await downloads.WaitForTerminationAsync();
+```
 
-- Termination is cooperative. The inherited `Cancel()` and `CancelAfter()` cancel only that core's token and do not traverse the tree.
-- Thread/task cores dispose themselves when the delegate exits, unless `NoDisposeOnCompletion` is set.
-- An `OperationCanceledException` that escapes the delegate after termination was requested is a normal exit: `TaskCore.Task` completes successfully, and a `ThreadCore` ends quietly. Any other exception, including an `OperationCanceledException` thrown before termination was requested, faults `TaskCore.Task` and is unhandled on a `ThreadCore`, which terminates the process.
-- Do not start `TaskCore.Task` yourself. It is already completed if the core was terminated when the task was created, and it stays unstarted if a delayed core is canceled before `Start`. Use `WaitForTerminationAsync()` to observe shutdown.
-- A group is only a container: waiting on it waits for its non-group descendants (independent ones only with `IncludeIndependent`). A group with no such descendants counts as terminated even if it is not canceled. Waits check every 10 ms.
-- `ExecutionRoot.WaitForTerminationAsync()` first requests termination of the whole `BaseGroup` subtree (including independent descendants) and waits for it. It then waits for the rest of the tree within the remaining timeout. It does **not** cancel the root's other children, so call `root.RequestTermination()` first. `IndependentGroup` is waited for only with `IncludeIndependent`, and the wait never cancels it.
-- `CompletionTask` runs continuations asynchronously. Cancellation and disposal do not complete it.
+- `GetOrAddGroup(isIndependent, name)` returns the child group with that name, or creates it.
+- `AddChild(core)` or `core.Parent = group` moves an execution within the same root. `core.Parent = null` detaches it: it keeps running, but ancestors no longer stop it or wait for it.
+- `GetChildren()`, `FindChild(id)`, and `ChildCount` inspect the direct children.
+- A terminated group cannot be reused, because work attached to it is terminated immediately. Dispose it and create a new one.
 
-A graceful shutdown of the whole tree:
+#### Independent executions
+
+Set `IsIndependent` for work that must outlive its siblings. Requests and waits on an ancestor skip it and its subtree, unless you specify `TerminationOptions.IncludeIndependent`.
+
+`ExecutionRoot` has two independent groups:
+
+| Group | Purpose | `root.RequestTermination()` | `root.WaitForTerminationAsync()` |
+| --- | --- | --- | --- |
+| `BaseGroup` | Services that other work needs until the end, such as a logger | Skipped | Canceled and waited for |
+| `IndependentGroup` | Units with their own lifetime. `GetOrAddUnitGroup(name)` creates a group in it. | Skipped | Skipped |
+
+To stop everything, including independent work:
 
 ```csharp
 root.RequestTermination(TerminationOptions.IncludeIndependent);
@@ -156,258 +194,305 @@ var terminated = await root.WaitForTerminationAsync(TimeSpan.FromSeconds(5), Ter
 root.Dispose();
 ```
 
-### Disposal
+#### Dispose
 
-- `Dispose()` requests termination, removes the execution from its parent and stack, and resets `Id` to 0. It does not join threads or tasks, and once disposed, the execution is no longer awaited by its ancestors. Repeated calls have no effect.
-- Disposing an execution while another thread is terminating it does not drop its cancellation callbacks: every callback still runs.
-- Disposing a group first detaches it from its parent and stack, so lookups such as `GetOrAddGroup()` and `FindChild()` no longer return it. It then cancels its whole subtree, repeating until nothing attached is left uncanceled. Work attached to a descendant during disposal, for example by a cancellation callback or another thread, is therefore terminated as well. Finally, the non-independent descendants are detached from their parents and stacks. They are canceled but not disposed; thread/task cores still dispose themselves when their delegates exit.
-- Independent children of a disposed group are detached **without** being canceled. They keep running outside the tree, so terminate them yourself.
-- Disposing an `ExecutionRoot` terminates the whole tree, including `BaseGroup`, `IndependentGroup`, unit groups, and all independent descendants. It does not wait; for a graceful shutdown, await `WaitForTerminationAsync()` first.
-- A disposed group rejects new children with `ObjectDisposedException`.
+- Thread and task cores dispose themselves when their delegates exit. Dispose groups and completion cores yourself.
+- Disposing a group cancels and detaches its descendants. Independent children are detached **without** being canceled.
+- Disposing the root cancels the whole tree, including all independent descendants.
+- Attaching an execution to a disposed parent throws `ObjectDisposedException`.
 
-## Execution stacks
+### Execution stack
 
-An `ExecutionStack` tracks executions of one root separately from the parent-child tree.
+`ExecutionStack` keeps executions of one root in the order they were pushed. Use it for nested operations when you need the most recent one.
 
 ```csharp
 var stack = new ExecutionStack(root);
-using var operation = stack.PushNew(root.BaseGroup);
-operation.SetCompleted();
-await operation.CompletionTask;
+using (var operation = stack.PushNew(root)) // A TaskCompletionGroup under the root.
+{
+    stack.LastCore?.RequestTermination(); // Cancel the most recent operation, for example on Ctrl+C.
+    Console.WriteLine(operation.CanContinue); // False
+}
+
+Console.WriteLine(stack.IsEmpty); // True: disposal removes the operation.
 ```
 
-- `PushNew(parent, signalHandler)` creates a non-independent `TaskCompletionGroup` under `parent` and adds it to the stack.
-- `TryPush(core)` adds an existing execution. It returns `true` if the execution is now (or already) on this stack, and `false` if it is on another stack or has been disposed. An execution from a different root throws `InvalidOperationException`.
-- An execution belongs to at most one stack. It leaves the stack when it, or a group that contains it, is disposed.
-- `FirstCore`, `LastCore`, `Count`, `IsEmpty`, and `Find(id)` inspect the stack. Counts are advisory while membership changes.
+- `TryPush(core)` pushes an existing execution. It returns `false` if the execution is on another stack or has been disposed.
+- `FirstCore`, `LastCore`, `Find(id)`, `Count`, and `IsEmpty` inspect the stack.
+- There is no pop method. An execution leaves the stack when it, or a group that contains it, is disposed.
 
-## Reusable jobs
+### Reusable jobs
 
-### Worker
-
-`ReusableJobWorker<TJob>` is a `TaskCore` that queues jobs and pools the job objects, so a steady stream of work allocates little. Process jobs with a `JobProcessor` delegate (synchronous), or override `ProcessJobAsync(job, cancellationToken)` (asynchronous); the token is the worker's own token.
+`ReusableJobWorker<TJob>` is a `TaskCore` that processes queued jobs and reuses the job objects.
 
 ```csharp
-using var worker = new ReusableJobWorker<PrintJob>(root, (_, job) =>
-{
-    Console.WriteLine(job.Message);
-});
-worker.MaxConcurrentTasks = 4;
+using var worker = new SquareWorker(root);
 
 var job = worker.Rent();
-job.Message = "Hello";
+job.Input = 3;
 worker.Add(job);
 await job.WaitAsync();
-Console.WriteLine(job.State); // Completed or Aborted
-worker.Return(job);
-await worker.WaitForCompletionAsync();
-
-public record class PrintJob : ReusableTaskJob
+if (job.State == ReusableJobState.Completed) // Aborted if it failed or the worker stopped.
 {
-    public string Message { get; set; } = "";
+    Console.WriteLine(job.Output); // 9
+}
+
+worker.Return(job); // Do not use the job after this.
+
+public record class SquareJob : ReusableTaskJob
+{
+    public int Input { get; set; }
+
+    public int Output { get; set; }
+}
+
+public class SquareWorker(ExecutionGroup parent) : ReusableJobWorker<SquareJob>(parent)
+{
+    protected override async Task ProcessJobAsync(SquareJob job, CancellationToken cancellationToken)
+    {
+        await Task.Delay(10, cancellationToken);
+        job.Output = job.Input * job.Input;
+    }
 }
 ```
 
-| Member | Behavior |
+For synchronous processing, pass a delegate instead of deriving a class: `new ReusableJobWorker<SquareJob>(root, (_, job) => job.Output = job.Input * job.Input)`.
+
+Choose the base class of the job by how callers wait:
+
+| Job type | Wait |
 | --- | --- |
-| Constructor | `(parent, processJob = null, poolCapacity = 32, options = None)`. `poolCapacity` limits the idle jobs kept for reuse. |
-| `Rent(options)` | Returns a pooled or new job in the `Initial` state. |
-| `Add(job)` | Queues an `Initial` job (it becomes `Pending`); other states throw `InvalidOperationException`. A stopped or disposed worker aborts the job. |
-| `Return(job)` | Pools a `Completed` or `Aborted` job; jobs in other states are ignored. |
-| `WaitForCompletionAsync(timeout, ct)` | Waits until the worker is idle. See [Waiting for jobs](#waiting-for-jobs). |
-| `MaxConcurrentTasks` | The maximum number of concurrent processors (default 1, minimum 1). |
-| `IsIdle` / `PendingJobCount` | Whether no job is pending or running / the number of queued jobs. |
-| `OnJobFinished(job)` | Override hook. Runs after a job completes or aborts, before its waiters are released. |
-| `OnTerminated()` | Override hook. Runs when the worker loop exits, after all active processors finish. |
+| `ReusableTaskJob` (recommended) | `await job.WaitAsync(...)` or `await job.Task` |
+| `ReusableBlockingJob` | `job.Wait(...)` blocks the thread |
+| `ReusableJob` | None |
 
-### Job types
-
-| Job type | Wait primitive |
+| Worker member | Description |
 | --- | --- |
-| `ReusableTaskJob` | `Task` / `WaitAsync()`; recommended for asynchronous callers. Each rental has its own task, created only if it is read before the job completes. |
-| `ReusableBlockingJob` | `Wait()`, backed by one reusable `ManualResetEventSlim`. |
-| `ReusableJob` | None; for fire-and-forget work. |
+| Constructor | `(parent, processJob = null, poolCapacity = 32, options = None)`. `poolCapacity` limits the idle jobs kept for reuse, not the queue. |
+| `Rent(options)` | Returns a job in the `Initial` state. With `ReusableJobOptions.ReturnToPoolOnCompletion`, the worker returns the job by itself (fire-and-forget). |
+| `Add(job)` | Queues an `Initial` job. A stopped worker aborts it. |
+| `Return(job)` | Returns a finished job to the pool. |
+| `WaitForCompletionAsync(timeout, ct)` | Waits until no job is pending or running. |
+| `MaxConcurrentTasks` | The number of jobs processed at the same time. The default is 1. |
+| `IsIdle`, `PendingJobCount` | Whether all jobs have finished, and the number of queued jobs. |
+| `ProcessJobAsync(job, ct)` | Override it to process a job. It is not called if a delegate was passed to the constructor. |
+| `OnJobFinished(job)` | Override it to handle finished jobs in one place. It runs before the waits of the job end. |
+| `OnTerminated()` | Override it to clean up when the worker stops. |
 
-Derive a `record class` from one of these types and add your own properties. Rent with `ReusableJobOptions.ReturnToPoolOnCompletion` to have the worker return the job automatically when it finishes (fire-and-forget).
+- **States**: `Initial` → `Pending` → `Running` → `Completed` or `Aborted` → `Pooled`.
+- **Failure**: an exception in the processing code or `OnJobFinished()` aborts that job only, and is not reported anywhere else.
+- **Stop**: when the worker is terminated, running jobs finish with a canceled token, and pending jobs are aborted. To finish pending jobs first:
 
-### Job lifecycle
+  ```csharp
+  await worker.WaitForCompletionAsync();
+  worker.RequestTermination();
+  await worker.WaitForTerminationAsync();
+  ```
 
-`Initial` (rented) -> `Pending` (added) -> `Running` -> `Completed` or `Aborted` -> `Pooled` (returned).
+- **Context**: jobs run under the `ExecutionContext` captured when the worker was created. `AsyncLocal` values of the caller of `Add()` are not visible.
 
-- A job is `Aborted` when the worker is stopping, when processing throws, or when `OnJobFinished()` throws. The exception is not reported anywhere else, so log failures inside the processor. A failing job does not stop the worker or other jobs.
-- `State` becomes final before `OnJobFinished()` runs. Waiters are released after it, even if it throws.
-- When the worker is terminated (by `RequestTermination()` on it or an ancestor), it aborts pending jobs, lets running jobs finish (they see the canceled token), waits for all processors, calls `OnTerminated()`, and then disposes itself unless `NoDisposeOnCompletion` is set.
-- `Dispose()` cancels the worker and aborts pending jobs immediately. It does not wait for running jobs.
-- A `DelayedStart` worker that is terminated before `Start` aborts its queued jobs when canceled, and never calls `OnTerminated()`.
+### Locks
 
-### Waiting for jobs
-
-- A job wait completes for both `Completed` and `Aborted`, so inspect `State`. Canceling or timing out a wait never cancels the job.
-- `ReusableTaskJob.WaitAsync(ct)` throws `OperationCanceledException` on cancellation; `WaitAsync(timeout, ct)` also throws `TimeoutException` on timeout.
-- `ReusableBlockingJob.Wait(timeout, ct)` returns `false` on timeout and throws `OperationCanceledException` on cancellation.
-- Waiting on a returned job throws `InvalidOperationException`. A `ReusableTaskJob` reused from the pool and rented with `ReturnToPoolOnCompletion` has no completion source, so its `Task` and `WaitAsync()` throw as well.
-- `worker.WaitForCompletionAsync()` returns `true` as soon as no job is pending or running, including aborted jobs, so it does not mean every job succeeded. It returns `false` on timeout, on cancellation, if the worker is disposed, or if it stops with jobs outstanding. The wait is event-driven (with a 1-second safety check), not a fixed-interval poll. It observes idleness and is not a barrier against later `Add()` calls.
-
-### Concurrency and threading
-
-- Set `MaxConcurrentTasks` before submitting work. Raising it adds processors as jobs arrive; lowering it does not interrupt active processors.
-- With a limit above 1, the `JobProcessor` delegate, `ProcessJobAsync()`, and `OnJobFinished()` run concurrently and must be thread-safe. Jobs are dequeued in FIFO order but may finish in any order.
-- The main processing loop is hosted by the worker's long-running task; additional processors run on the thread pool.
-- All jobs run under the `ExecutionContext` captured when the worker was constructed. `AsyncLocal` values of the thread that calls `Add()` do not flow into jobs.
-- `OnJobFinished()` may run on any thread, including the thread that calls `Add()`, `Dispose()`, or `RequestTermination()` when pending jobs are aborted.
-
-### Pooling rules
-
-- Return a job only to the worker that rented it, and only after processing and all waits have finished. A final `State` is not enough: the worker may still be running `OnJobFinished()` and releasing waiters.
-- Do not touch a job after returning it. `Return()` does not reset your properties, so reset them before reuse.
-- Jobs rented with `ReturnToPoolOnCompletion` are fire-and-forget: do not await, access, or return them after `Add()`.
-- The pool keeps up to `poolCapacity` idle jobs; extra returned jobs are discarded.
-- Jobs use reference equality. A copy made with `with` is a new job in the `Initial` state, with default options and its own wait primitive; your properties are copied. The compiler still generates `GetHashCode()` from the properties of your derived record, so override it (`public override int GetHashCode() => base.GetHashCode();`) if you use jobs as hash keys. `ToString()` is safe on pooled jobs.
-
-## Pulse events
-
-`AsyncPulseEvent` supports **one waiter at a time**. A pulse that arrives while no one is waiting is retained by default, and several retained pulses coalesce into one. Pass `retainPulseIfNoWaiter: false` to drop such pulses instead.
-
-```csharp
-var pulse = new AsyncPulseEvent();
-var waiting = pulse.WaitAsync(TimeSpan.FromSeconds(5), root.CancellationToken);
-pulse.Pulse();
-bool signaled = await waiting;
-```
-
-- `WaitAsync(timeout, ct)` returns `true` for a pulse and `false` on timeout or cancellation; it throws for neither. Continuations of pending waits run asynchronously.
-- A second concurrent wait throws `InvalidOperationException`.
-- An already canceled token returns `false` without consuming a retained pulse. A zero timeout only checks for a retained pulse.
-- A timeout must be infinite or between 0 and `int.MaxValue` milliseconds.
-- `Pulse()` is lock-free and can be called from any thread. Whatever was written before a pulse is visible once the wait returns, even if that pulse was coalesced into an earlier one.
-
-## Locks
-
-`SemaphoreLock` is a non-reentrant exclusive lock for synchronous and asynchronous callers.
+`SemaphoreLock` is an exclusive lock for synchronous and asynchronous code. It can be held across `await`.
 
 ```csharp
 var mutex = new SemaphoreLock();
 using (mutex.EnterScope())
 {
-    Console.WriteLine("Synchronous access");
+    Console.WriteLine("Synchronous");
 }
 
 using (await mutex.EnterScopeAsync())
 {
-    await Console.Out.WriteLineAsync("Asynchronous access");
+    await Task.Delay(10);
+}
+
+if (await mutex.EnterAsync(TimeSpan.FromSeconds(1), root.CancellationToken))
+{
+    try
+    {
+        await Task.Delay(10);
+    }
+    finally
+    {
+        mutex.Exit();
+    }
 }
 ```
 
-| Member | Behavior |
+| Member | Description |
 | --- | --- |
-| `Enter()` / `EnterScope()` | Blocks until the lock is acquired. Throws `ThreadInterruptedException` if the thread is interrupted, without leaving a queued waiter behind. |
+| `EnterScope()`, `EnterScopeAsync()` | Waits for the lock and returns a `LockScope` that releases it. |
+| `Enter()`, `EnterAsync()` | Waits for the lock. Always returns `true`. |
+| `EnterAsync(timeout, ct)` | Returns `false` on timeout or cancellation. Overloads take only one of the two. |
 | `TryEnter()` | Acquires the lock only if it is free. |
-| `EnterAsync()` / `EnterScopeAsync()` | Waits asynchronously and always acquires the lock. |
-| `EnterAsync(timeout)`, `EnterAsync(ct)`, `EnterAsync(timeout, ct)` | Returns `false` on timeout or cancellation. `TimeSpan.Zero` only tries once. |
-| `Exit()` | Releases the lock. Throws `SynchronizationLockException` if it is not held. Interrupting the thread does not prevent the release; the interrupt is delivered at its next blocking call. |
-| `IsLocked` | Whether the lock is held. |
+| `Exit()` | Releases the lock. Throws `SynchronizationLockException` if it is not held. |
+| `IsLocked` | Whether any caller holds the lock. |
 
-- Pair each successful `Enter()`, `EnterAsync()`, or `TryEnter()` with exactly one `Exit()`, normally in `finally`. Scopes release automatically.
-- Ownership is not tracked: entering again from the same flow deadlocks, and any thread may call `Exit()` (for example, after an `await`).
-- Keep the instance private, because it locks itself internally (`lock (this)`).
-- An already canceled token returns `false` immediately, even if the lock is free. An invalid timeout (negative other than -1 ms, or above 4,294,967,294 ms) throws `ArgumentOutOfRangeException` before the lock or its queue changes.
-- If acquisition wins a race with cancellation, the result is `true` and you must call `Exit()`.
-- Continuations of asynchronous waiters never run inline inside `Exit()` or `CancellationTokenSource.Cancel()`.
+Related types: `ILockable` and `IAsyncLockable` are the lock interfaces. `MonitorLock` is a reentrant lock for synchronous code only. `ILockProvider` exposes a `System.Threading.Lock` through `LockObject`.
 
-| Type | Purpose |
-| --- | --- |
-| `ILockable` / `IAsyncLockable` | Lock interfaces (`Enter()`, `Exit()`, `IsLocked`, `EnterAsync()`) with default `EnterScope()` / `EnterScopeAsync()` helpers. |
-| `MonitorLock` | A reentrant `Monitor` wrapper. It is thread-affine: release it on the acquiring thread and never hold it across `await`. `IsLocked` reports ownership by the current thread. |
-| `LockScope` | A disposable struct that releases its lock once. `IsLocked` tells whether it holds the lock. Do not copy it: each copy has its own ownership flag. |
-| `ILockProvider` | Exposes a `System.Threading.Lock` through `LockObject`. |
+### Pulse event
 
-## Other utilities
+`AsyncPulseEvent` wakes one waiting loop. Pulses that arrive while nobody is waiting are kept as **one** pulse, so process everything that is available after each wait.
 
-| API | Behavior |
-| --- | --- |
-| `DelayedTaskExecutor` | Coalesces `Request()` calls into one delayed run of an asynchronous action. |
-| `SingleTask` | `TryRun()` runs work on the thread pool when idle, and returns `null` while busy. `RunningTask` is the current task. |
-| `UniqueWork` | `Run()` starts the work on the thread pool, or returns the task already in progress. |
-| `MicroSleep` | A blocking sleep specified in microseconds, using native timers. |
-| `ExecutionId.Get()` | Returns an ambient `long` ID for the current asynchronous flow. |
-| `CancellationTokenPool` | `Rent()` and `Return()` pooled `CancellationTokenSource` instances (up to `PoolCapacity`, 256). |
-| `EstimateSize` | `Struct<T>()` returns the managed size of `T` (pointer size for reference types). `Class<T>()` and `Constructor(factory)` return the average bytes allocated per construction on the current thread. |
-| `Task.TryDelay(delay, ct)` | A C# 14 static extension on `Task` that returns `false` on cancellation instead of throwing. |
-| `AbortOrComplete` | A result enum: `Abort` or `Complete`. |
-| `PanicException` | An application-defined fatal error. Throwing it does not terminate the process by itself. |
+```csharp
+var queue = new System.Collections.Concurrent.ConcurrentQueue<int>();
+var pulse = new AsyncPulseEvent();
+_ = new TaskCore(root, async core =>
+{
+    while (await pulse.WaitAsync(core.CancellationToken)) // false when canceled.
+    {
+        while (queue.TryDequeue(out var item))
+        {
+            Console.WriteLine(item);
+        }
+    }
+});
 
-- **DelayedTaskExecutor** (`new DelayedTaskExecutor(action, delay, cancellationToken)`): the delay starts at the first request; later requests do not restart it. Requests during the delay coalesce, and the run sees everything written before them. Requests during a run schedule at most one more run, which happens even if the current run fails. A zero delay still runs asynchronously. `Request()` returns `true` if it changed the state. Cancellation drops pending runs. Handle exceptions inside the action, because `Request()` does not expose the background task.
-- **SingleTask** and **UniqueWork**: failures and cancellation propagate through the returned task (to every caller sharing a `UniqueWork` run). A new run can start once the current one completes. `UniqueWork` always starts work on the thread pool, never inline under its lock.
-- **MicroSleep**: uses `nanosleep` on Unix and a high-resolution waitable timer on Windows, falling back to `timeBeginPeriod(1)` and `Thread.Sleep` (rounded up to whole milliseconds). `CurrentMode` shows which is used. `Sleep(int microseconds)` rejects negative values and throws `ObjectDisposedException` after disposal; an interrupted Unix sleep resumes for the remaining time. It is not thread-safe, and precision depends on the OS. Dispose it to release native resources (a finalizer also releases the fallback timer period).
-
-  ```csharp
-  using var sleeper = new MicroSleep();
-  sleeper.Sleep(microseconds: 500);
-  ```
-
-- **ExecutionId**: assigned on the first call and then returned within the flow, including flows started from it afterwards. An ID first assigned in a child flow (such as an awaited method) does not flow back to the caller, so call `Get()` at the start of the logical operation. IDs are unique only within the process.
-- **CancellationTokenPool**: a rented source is yours alone. Return it once, after its registrations finish and its old tokens are no longer used. Canceled sources cannot be reset and are disposed. Linked and derived sources are disposed too, because a linked source stays subscribed to its parents. Returning a disposed plain source throws `ObjectDisposedException`.
-- **EstimateSize**: includes allocations made inside the constructor or factory. One untimed warm-up call excludes one-time costs such as static constructors, so the factory runs 1,001 times.
-
-## Performance and allocation notes
-
-- Allocation-free paths: consuming a retained pulse, uncontended `SemaphoreLock.EnterAsync()` and `EnterScopeAsync()` (one cached task per lock), `TryDelay()` that returns immediately (zero delay or already canceled), `WaitForTerminationAsync()` on a target that has already terminated, `FindChild()`, and `GetChildren()` while membership is unchanged. `TaskCompletionCore` and `TaskCompletionGroup` create their completion source only when `CompletionTask` is first read.
-- Pending waits allocate. A cancelable wait adds a token registration, and a timed pulse or lock wait also rents a pooled `CancellationTokenSource`. `SemaphoreLock.EnterAsync(timeout, ct)` registers directly on the tokens, without an async state machine.
-- `TryDelay()` reports cancellation from the task status, without throwing and catching an exception internally.
-- `WaitForTerminationAsync()` polls every 10 ms using one `PeriodicTimer` per call, so expect up to about 10 ms of latency.
-- Each running `TaskCore`, including each worker, occupies a dedicated thread that hosts its asynchronous delegate. Use one worker for a large stream of jobs instead of one core per job.
-- Workers use pooled async state machines for job processing, start additional processors without capturing the caller's context, and wake `WaitForCompletionAsync()` by event instead of polling. Waking an idle worker and starting an additional processor do not allocate.
-- `ReusableTaskJob` allocates a completion source only if its task is read before the job completes, `ReusableBlockingJob` reuses its event, and `ReusableJob` has no wait primitive.
-
-## Upgrade notes
-
-Several public members were renamed; see [Arc.Threading Name Changes](doc/Arc.Threading%20Name%20Changes.md). For example, the parameter of `MicroSleep.Sleep()` is now `microseconds`. These behavior changes may surprise existing code:
-
-- Disposing `ExecutionRoot` terminates the whole tree, including `BaseGroup`, `IndependentGroup`, and unit groups. ([Disposal](#disposal))
-- Disposing a group also terminates work attached to its subtree during disposal. ([Disposal](#disposal))
-- A thread/task core that is canceled before it starts is disposed when `Start` arrives. A non-delayed core of a library type created under a terminated parent is disposed inside its constructor; derived types are not. ([Startup and signals](#startup-and-signals))
-- An `OperationCanceledException` thrown after termination was requested completes `TaskCore.Task` successfully, and no longer crashes the process from a `ThreadCore`. ([Termination and completion](#termination-and-completion))
-- `ThreadCore` runs on a foreground thread. ([Startup and signals](#startup-and-signals))
-- Groups forward a signal to every child even if one throws, and rethrow afterwards. ([Startup and signals](#startup-and-signals))
-- Default `Id` values come from a process-wide counter instead of random numbers, and disposal resets `Id` to 0. ([Ownership and groups](#ownership-and-groups))
-- `ReusableJobWorker.WaitForCompletionAsync()` is event-driven and returns as soon as the worker is idle. ([Waiting for jobs](#waiting-for-jobs))
-- All jobs run under the `ExecutionContext` captured when the worker was constructed, not the producer's. ([Concurrency and threading](#concurrency-and-threading))
-- Jobs use reference equality, and `with` copies start fresh in the `Initial` state. A pooled `ReusableTaskJob` rented with `ReturnToPoolOnCompletion` has no `Task`. ([Pooling rules](#pooling-rules))
-- `CancellationTokenPool.Return()` disposes linked and derived sources instead of pooling them. ([Other utilities](#other-utilities))
-- `DelayedTaskExecutor` still performs a rerun that was requested during a failed run. ([Other utilities](#other-utilities))
-
-## NativeAOT
-
-The library enables `IsAotCompatible`. `NativeAotSmokeTest` exercises execution trees, generic cores and workers, pooling, token conversion, synchronization, ambient IDs, allocation helpers, and native sleep. It fails when run on a JIT (dynamic-code) runtime, so run the published executable.
-
-The smoke project roots the whole library for trimming analysis and treats compiler, trimming, and AOT warnings as errors. CI publishes and runs it for Windows x64 and Linux x64. Install the [NativeAOT prerequisites](https://learn.microsoft.com/en-us/dotnet/core/deploying/native-aot/#prerequisites) before publishing.
-
-```powershell
-dotnet publish NativeAotSmokeTest/NativeAotSmokeTest.csproj -c Release -r win-x64 -o artifacts/nativeaot/win-x64
-./artifacts/nativeaot/win-x64/NativeAotSmokeTest.exe
+queue.Enqueue(1); // Write the data first,
+pulse.Pulse(); // and then wake the loop.
 ```
+
+- `Pulse()` can be called from any thread and never blocks.
+- `WaitAsync(timeout, ct)` returns `false` on timeout or cancellation. A zero timeout only checks for a kept pulse.
+- Only one wait can be in progress. A second one throws `InvalidOperationException`.
+- `new AsyncPulseEvent(retainPulseIfNoWaiter: false)` drops pulses that arrive while nobody is waiting.
+
+### Other utilities
+
+```csharp
+// Combine a burst of requests into one delayed run.
+var saver = new DelayedTaskExecutor(
+    async cancellationToken => await Console.Out.WriteLineAsync("Saved"),
+    TimeSpan.FromMilliseconds(100),
+    root.CancellationToken);
+saver.Request();
+saver.Request(); // Combined with the first request.
+
+// Run on the thread pool, or skip if the previous run is still in progress.
+var single = new SingleTask();
+if (single.TryRun(async () => await Task.Delay(10)) is { } started)
+{
+    await started;
+}
+
+// Callers that overlap share one run.
+var refresh = new UniqueWork(async () => await Task.Delay(10));
+await Task.WhenAll(refresh.Run(), refresh.Run());
+
+// Returns false on cancellation instead of throwing.
+bool elapsed = await Task.TryDelay(10, root.CancellationToken);
+
+// Block the thread for 0.5 ms.
+using var sleeper = new MicroSleep();
+sleeper.Sleep(microseconds: 500);
+```
+
+| Type | Description |
+| --- | --- |
+| `DelayedTaskExecutor` | The delay starts at the first request, and later requests do not extend it. Requests during a run schedule one more run. Runs never overlap. Exceptions in the action are not reported. |
+| `SingleTask` | `TryRun(work)` returns the task of the run, or `null` if another run is in progress. |
+| `UniqueWork` | `Run()` starts the work given to the constructor, or joins the run in progress. The result is not cached. |
+| `MicroSleep` | Uses `nanosleep` on Unix and a high-resolution timer on Windows. It is not thread-safe. The precision depends on the OS. |
+| `CancellationTokenPool` | `Rent()` and `Return(source)` reuse `CancellationTokenSource` instances. |
+| `ExecutionId` | `Get()` returns a number that identifies the current asynchronous flow, for example for logs. |
+| `EstimateSize` | `Struct<T>()`, `Class<T>()`, and `Constructor(factory)` measure sizes in bytes for diagnostics. |
+| `AbortOrComplete`, `PanicException` | A result enum and an exception type for applications. The library does not use them. |
+
+## Important notes
+
+### Results, timeouts, and cancellation
+
+- `TryDelay()`, `WaitForTerminationAsync()`, `WaitForCompletionAsync()`, `AsyncPulseEvent.WaitAsync()`, and `SemaphoreLock.EnterAsync()` return `false` on timeout or cancellation. They **do not throw**, so check the result.
+- Job waits are different. `ReusableTaskJob.WaitAsync()` throws `TimeoutException` or `OperationCanceledException`. `ReusableBlockingJob.Wait()` returns `false` on timeout and throws `OperationCanceledException` on cancellation.
+- Canceling a wait never cancels the work itself.
+- For timeouts, `Timeout.InfiniteTimeSpan` (or -1 ms) means no limit, and zero means check once. Other negative values throw `ArgumentOutOfRangeException`.
+
+### Execution lifetime
+
+- `WaitForTerminationAsync()` does not stop anything, except `BaseGroup` when called on the root. Call `RequestTermination()` first.
+- Waiting for a group covers only the work that is still in the tree. Work that was disposed or detached while running is not waited for.
+- The wait returns `true` even if the work failed. Await `TaskCore.Task` to observe an exception.
+- Do not await the termination of an execution from its own delegate, because it would wait for itself.
+- `Cancel()` and `CancelAfter()`, inherited from `CancellationTokenSource`, cancel only that execution and not its descendants. Use `RequestTermination()`.
+- An `ExecutionCore` or `TaskCompletionCore` attached to a group keeps `WaitForTerminationAsync()` waiting until it is terminated or disposed. `SetCompleted()` does not terminate it, and termination does not complete its `CompletionTask`.
+- Work attached to a terminated parent is terminated immediately and never runs. Library types are then disposed in their constructor, but derived types are not, so dispose them yourself. The same applies to a `DelayedStart` core that never receives `Start`.
+
+### Exceptions
+
+- An `OperationCanceledException` that escapes a thread or task core after termination was requested is a normal exit.
+- Any other exception faults `TaskCore.Task` without further notice, or **terminates the process** in a `ThreadCore`.
+- Do not pass an `async` lambda to `ThreadCore` or to the job delegate of a worker. Both take delegates that return `void`, so the work would be treated as finished at its first `await`.
+
+### Jobs
+
+- Check `job.State` after a wait. The wait also ends when the job is aborted.
+- Return a job only once, only to the worker that rented it, and only after all waits for it have finished. Do not poll `State` instead of waiting, because the worker may still be using the job.
+- A job keeps your property values when it is reused, so set all of them after `Rent()`.
+- With `ReturnToPoolOnCompletion`, do not wait for, read, or return the job after `Add()`.
+- `WaitForCompletionAsync()` returns `true` even if some jobs were aborted.
+- With `MaxConcurrentTasks` above 1, the processing code and `OnJobFinished()` must be thread-safe, and jobs may finish in any order. Set it before adding jobs.
+- Jobs are compared by reference. The compiler still generates `GetHashCode()` from the properties of a derived record, so add `public override int GetHashCode() => base.GetHashCode();` if you use jobs as dictionary keys.
+
+### Locks and other types
+
+- `SemaphoreLock` is not reentrant: acquiring it again while holding it waits forever. It does not check who releases it, so call `Exit()` exactly once for each successful acquisition.
+- Keep a `SemaphoreLock` private, because it uses itself as an internal monitor. Do not copy a `LockScope`.
+- Write `using (await mutex.EnterScopeAsync())`. Without `await`, the code compiles but does not release the lock.
+- A `MonitorLock` belongs to a thread, so never hold it across `await`.
+- Return a source to `CancellationTokenPool` once, after you have finished with its token.
+- Call `ExecutionId.Get()` at the start of the logical operation. An ID first assigned inside an `async` method is not visible to its caller.
+
+## Other information
+
+### Performance
+
+- Each running `TaskCore`, `ThreadCore`, or worker occupies one thread. For many short operations, use one worker instead of one core per operation.
+- `WaitForTerminationAsync()` checks the state about every 10 ms. Other waits are event-driven.
+- These paths do not allocate: an uncontended `SemaphoreLock`, a wait that consumes a kept pulse, a wait for work that has already terminated, and `TryDelay()` after termination. A steady stream of jobs reuses the job objects and the internal state.
+
+### Upgrading
+
+Several public members were renamed in earlier versions. See [Arc.Threading Name Changes](https://github.com/archi-Doc/Arc.Threading/blob/main/doc/Arc.Threading%20Name%20Changes.md). These behavior changes may also affect older code:
+
+- Disposing `ExecutionRoot` terminates the whole tree, including `BaseGroup` and `IndependentGroup`.
+- Disposing a group also terminates work that is attached to its subtree during the disposal.
+- A core that is canceled before it starts is disposed when it receives `Start`.
+- An `OperationCanceledException` after a termination request no longer faults `TaskCore.Task` or crashes a `ThreadCore`.
+- `ThreadCore` uses a foreground thread.
+- A group forwards a signal to every child even if one throws, and rethrows the exception afterwards.
+- `Id` comes from a process-wide counter instead of a random number, and is reset to 0 on disposal.
+- Jobs run under the `ExecutionContext` of the code that created the worker, not of the caller of `Add()`.
+- Jobs are compared by reference, and a `with` copy starts in the `Initial` state.
+- `CancellationTokenPool.Return()` disposes linked and derived sources instead of pooling them.
+
+### NativeAOT
+
+The library is compatible with trimming and NativeAOT (`IsAotCompatible`). CI publishes and runs `NativeAotSmokeTest` on Windows x64 and Linux x64. To run it locally, install the [prerequisites](https://learn.microsoft.com/en-us/dotnet/core/deploying/native-aot/#prerequisites), and replace `win-x64` with your runtime identifier:
 
 ```sh
-dotnet publish NativeAotSmokeTest/NativeAotSmokeTest.csproj -c Release -r linux-x64 -o artifacts/nativeaot/linux-x64
-./artifacts/nativeaot/linux-x64/NativeAotSmokeTest
+dotnet publish NativeAotSmokeTest/NativeAotSmokeTest.csproj -c Release -r win-x64 -o artifacts/nativeaot/win-x64
+./artifacts/nativeaot/win-x64/NativeAotSmokeTest
 ```
 
-## Build, test, and coverage
+### Build and test
 
 ```sh
 dotnet build Arc.Threading.slnx -c Release
 dotnet test --project xUnitTest/xUnitTest.csproj -c Release
-dotnet test --project xUnitTest/xUnitTest.csproj -c Release --coverage --coverage-output-format cobertura --coverage-output coverage.cobertura.xml --results-directory artifacts/coverage
 ```
 
-The test project uses Microsoft.Testing.Platform (selected in `global.json`) and its code coverage extension. Reports are written under `artifacts/coverage`. The Build and Test workflow runs the tests with coverage on Windows and Linux, and runs the NativeAOT smoke tests; OS-specific native paths are exercised only on the matching OS.
+`--project` is required because `global.json` selects Microsoft.Testing.Platform. To measure code coverage, add:
 
-Tests cover execution ownership and shutdown, delayed startup, worker concurrency and pooling, lock interruption and contention, races between two aligned threads (cancellation, disposal, pulses, and job completion), and allocation-sensitive operations. Coverage percentages describe executed lines and branches; they do not prove the absence of concurrency bugs.
+```sh
+--coverage --coverage-output-format cobertura --coverage-output coverage.cobertura.xml --results-directory artifacts/coverage
+```
 
-The 2026-12-24 Windows x64 Release run passed 215 tests: line coverage was 96.5% and branch coverage was 97.7%. Remaining gaps are mainly the Unix and fallback paths of `MicroSleep`, which cannot run on Windows, and rare race-retry branches.
-
-Run the allocation benchmarks (BenchmarkDotNet with `MemoryDiagnoser`) with:
+To run the allocation benchmarks:
 
 ```sh
 dotnet run --project Benchmark/Benchmark.csproj -c Release -- --filter '*HotPathBenchmark*'
 ```
+
+### License
+
+[MIT](https://github.com/archi-Doc/Arc.Threading/blob/main/LICENSE)

@@ -15,30 +15,67 @@ namespace Arc.Threading;
 #pragma warning disable SA1405 // Debug.Assert should provide message text
 
 /// <summary>
-/// Provides a job worker that processes pooled, reusable <typeparamref name="TJob"/> instances on a background task.<br/>
-/// To process the actual job, either override <see cref="ProcessJobAsync(TJob, CancellationToken)"/> (recommended) or provide a <see cref="JobProcessor"/> in the constructor.<br/>
-/// <br/>
-/// Example: <br/>
-/// var job = worker.Rent(); // Rent a job object from the pool.<br/>
-/// job.Initialize(10); // Set the job parameters (user-defined).<br/>
-/// worker.Add(job); // Enqueue the job.<br/>
-/// await job.WaitAsync(); // Wait until the job is complete.<br/>
-/// worker.Return(job); // Return the job object to the pool.
+/// Processes queued jobs in the background and reuses the job objects. Use it for many small jobs.
 /// </summary>
 /// <typeparam name="TJob">
-/// The reusable job type handled by this worker. The type must inherit from <see cref="ReusableJob"/>
-/// and expose a public parameterless constructor.
+/// The job type: a <c>record class</c> derived from <see cref="ReusableTaskJob"/>, <see cref="ReusableBlockingJob"/>, or <see cref="ReusableJob"/>, with a public parameterless constructor.
 /// </typeparam>
 /// <remarks>
-/// This worker combines an internal object pool with a pending queue to reduce allocations and support high-throughput scheduling.<br/>
-/// Jobs are expected to follow the lifecycle:<br/>
-/// <see cref="ReusableJobState.Initial"/> -> <see cref="ReusableJobState.Pending"/> ->
-/// <see cref="ReusableJobState.Running"/> -> <see cref="ReusableJobState.Completed"/> (or <see cref="ReusableJobState.Aborted"/>) -> <see cref="ReusableJobState.Pooled"/> (after <see cref="Return(TJob)"/>).<br/>
-/// Jobs run under the execution context captured when the worker was created, not that of the thread that adds them.<br/>
-/// When the worker is terminated (its parent is terminated or it is disposed), pending jobs are aborted and their waiters are released.
-/// By default, the worker disposes itself when its processing loop exits, or when it receives the start signal after termination
-/// (see <see cref="ExecutionCoreOptions.NoDisposeOnCompletion"/>).
+/// <para>
+/// Pass a <see cref="JobProcessor"/> to the constructor for synchronous processing, or derive a class and override <see cref="ProcessJobAsync(TJob, CancellationToken)"/> for asynchronous processing.
+/// </para>
+/// <para>
+/// For each job, call <see cref="Rent(ReusableJobOptions)"/>, set its properties, call <see cref="Add(TJob)"/>, wait for the job, check <see cref="ReusableJob.State"/>, read the results, and call <see cref="Return(TJob)"/>.
+/// Do not use a job after returning it. For fire-and-forget jobs, specify <see cref="ReusableJobOptions.ReturnToPoolOnCompletion"/> and stop after <see cref="Add(TJob)"/>.
+/// </para>
+/// <para>
+/// An exception thrown while processing a job aborts only that job and is not reported anywhere, so handle or log errors in the processing code.
+/// Jobs are taken from the queue in order, one at a time unless <see cref="MaxConcurrentTasks"/> is increased.
+/// They run under the execution context captured when the worker was created, so <see cref="AsyncLocal{T}"/> values of the caller of <see cref="Add(TJob)"/> are not visible.
+/// </para>
+/// <para>
+/// The worker is a <see cref="TaskCore"/>. When it is terminated, running jobs finish, pending jobs are aborted, and all waits end.
+/// To finish the pending jobs first, await <see cref="WaitForCompletionAsync(CancellationToken)"/> before requesting termination.
+/// <see cref="Rent(ReusableJobOptions)"/>, <see cref="Add(TJob)"/>, <see cref="Return(TJob)"/>, and the wait methods can be called from any thread.
+/// </para>
 /// </remarks>
+/// <example>
+/// <code>
+/// using var worker = new SquareWorker(root);
+///
+/// var job = worker.Rent();
+/// job.Input = 3;
+/// worker.Add(job);
+/// await job.WaitAsync();
+/// if (job.State == ReusableJobState.Completed)
+/// {
+///     Console.WriteLine(job.Output); // 9
+/// }
+///
+/// worker.Return(job);
+///
+/// public record class SquareJob : ReusableTaskJob
+/// {
+///     public int Input { get; set; }
+///
+///     public int Output { get; set; }
+/// }
+///
+/// public class SquareWorker : ReusableJobWorker&lt;SquareJob&gt;
+/// {
+///     public SquareWorker(ExecutionGroup parent)
+///         : base(parent)
+///     {
+///     }
+///
+///     protected override async Task ProcessJobAsync(SquareJob job, CancellationToken cancellationToken)
+///     {
+///         await Task.Delay(10, cancellationToken);
+///         job.Output = job.Input * job.Input;
+///     }
+/// }
+/// </code>
+/// </example>
 public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDisposable
     where TJob : ReusableJob, new()
 {
@@ -46,26 +83,24 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
     private const int FallbackPollMilliseconds = 1_000; // Bounds a completion wait even if an idle notification is missed.
 
     /// <summary>
-    /// Represents the method that processes a job.
+    /// Processes one job synchronously.
     /// </summary>
-    /// <param name="worker">The <see cref="ReusableJobWorker{TJob}"/> instance which owns the job.</param>
+    /// <param name="worker">The <see cref="ReusableJobWorker{TJob}"/> that processes the job. Cast it if you need its members.</param>
     /// <param name="job">The job to process. Its state is <see cref="ReusableJobState.Running"/>.</param>
     /// <remarks>
-    /// The delegate runs synchronously on a background thread. An exception marks the job as <see cref="ReusableJobState.Aborted"/>.
+    /// Runs on a background thread. An exception aborts the job and is not reported anywhere else.
+    /// Do not pass an <c>async</c> lambda, because the job would finish at its first <c>await</c>; override <see cref="ProcessJobAsync(TJob, CancellationToken)"/> instead.
     /// </remarks>
     public delegate void JobProcessor(object worker, TJob job);
 
     #region FieldAndProperty
 
     /// <summary>
-    /// Gets or sets the maximum number of worker tasks allowed to process queued jobs concurrently.
+    /// Gets or sets the maximum number of jobs processed at the same time. The default is 1.
     /// </summary>
-    /// <value>
-    /// The concurrency limit for background processing. The default value is <c>1</c>.
-    /// </value>
     /// <remarks>
-    /// Values must be positive. Lowering the limit does not interrupt active processors.<br/>
-    /// With a limit greater than 1, the processor delegate, <see cref="ProcessJobAsync(TJob, CancellationToken)"/>, and <see cref="OnJobFinished(TJob)"/> may run concurrently.
+    /// Set it before adding jobs. An increase takes effect when a job is added or taken from the queue, and a decrease does not interrupt running jobs.
+    /// With a value greater than 1, the processing code and <see cref="OnJobFinished(TJob)"/> run concurrently and must be thread-safe, and jobs may finish in any order.
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">The value is less than 1.</exception>
     public int MaxConcurrentTasks
@@ -83,14 +118,14 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
     }
 
     /// <summary>
-    /// Gets a value indicating whether no job is pending and no job is being processed.
+    /// Gets a value indicating whether no job is pending or running.
     /// </summary>
     public bool IsIdle
         => Volatile.Read(ref this.numberOfOutstandingJobs) == 0 &&
            Volatile.Read(ref this.numberOfTasks) == 0;
 
     /// <summary>
-    /// Gets the current number of jobs waiting to be processed.
+    /// Gets the number of jobs in the queue, excluding running jobs.
     /// </summary>
     public int PendingJobCount => Volatile.Read(ref this.numberOfPendingJobs);
 
@@ -112,21 +147,20 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
     #endregion
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="ReusableJobWorker{TJob}"/> class.
+    /// Initializes a new instance of the <see cref="ReusableJobWorker{TJob}"/> class and starts it unless <see cref="ExecutionCoreOptions.DelayedStart"/> is set.
     /// </summary>
-    /// <param name="parent">The parent execution group used for lifecycle coordination.</param>
+    /// <param name="parent">The parent group. Pass an <see cref="ExecutionRoot"/> for a top-level worker.</param>
     /// <param name="processJob">
-    /// Optional delegate used to process each job. If <see langword="null"/>, <see cref="ProcessJobAsync(TJob, CancellationToken)"/> is invoked.
+    /// The delegate that processes each job synchronously, or <see langword="null"/> to call <see cref="ProcessJobAsync(TJob, CancellationToken)"/>.
     /// </param>
     /// <param name="poolCapacity">
-    /// The maximum number of idle jobs kept for reuse, rounded up to a power of two (at least 2). Jobs returned while the pool is full are discarded.
+    /// The maximum number of idle jobs kept for reuse, rounded up to a power of two (at least 2). It does not limit the queue; extra returned jobs are discarded.
     /// </param>
-    /// <param name="options">Behavior flags controlling startup and completion semantics.</param>
+    /// <param name="options">Specifies when the worker starts and whether it disposes itself.</param>
     /// <remarks>
-    /// Unless <see cref="ExecutionCoreOptions.DelayedStart"/> is set, the worker starts immediately.
-    /// If <paramref name="parent"/> is already terminated, the worker is terminated at once and jobs added to it are aborted.
-    /// Unless <see cref="ExecutionCoreOptions.DelayedStart"/> or <see cref="ExecutionCoreOptions.NoDisposeOnCompletion"/> is set, an instance of exactly this type is also disposed
-    /// before the constructor returns; an instance of a derived type is not, because its constructor has not run yet.
+    /// If <paramref name="parent"/> is terminated, the worker never starts, and jobs added to it are aborted.
+    /// With the default options, an instance of exactly this type is then disposed before the constructor returns.
+    /// An instance of a derived type is not, so its owner must dispose it.
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="parent"/> is <see langword="null"/>.</exception>
     /// <exception cref="ObjectDisposedException"><paramref name="parent"/> has been disposed.</exception>
@@ -155,13 +189,15 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
     }
 
     /// <summary>
-    /// Rents a reusable job instance from the internal pool, or creates one if the pool is empty.
+    /// Gets a job from the pool, or creates one if the pool is empty.
     /// </summary>
     /// <param name="options">
-    /// Options that control the behavior of the job.
-    /// With <see cref="ReusableJobOptions.ReturnToPoolOnCompletion"/>, do not access the job after passing it to <see cref="Add(TJob)"/>.
+    /// <see cref="ReusableJobOptions.ReturnToPoolOnCompletion"/> for a fire-and-forget job that the worker returns by itself.
     /// </param>
-    /// <returns>A job in the <see cref="ReusableJobState.Initial"/> state. Custom fields keep the values set before the job was returned.</returns>
+    /// <returns>A job in the <see cref="ReusableJobState.Initial"/> state.</returns>
+    /// <remarks>
+    /// Your own properties keep the values of the previous use, so set all of them. A rented job that is never returned is simply garbage collected.
+    /// </remarks>
     public TJob Rent(ReusableJobOptions options = default)
     {
         var job = this.freeJobs.Rent();
@@ -172,15 +208,18 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
     }
 
     /// <summary>
-    /// Returns a used job to the internal pool.<br/>
-    /// Reset custom state and finish all waits before returning the job. Do not access it afterward.
+    /// Returns a finished job to the pool. Do not use the job afterwards.
     /// </summary>
-    /// <param name="job">The job to return.</param>
+    /// <param name="job">A job that was used with this worker.</param>
     /// <remarks>
-    /// Only jobs in the <see cref="ReusableJobState.Completed"/> or <see cref="ReusableJobState.Aborted"/> state are accepted.<br/>
-    /// Other jobs are silently ignored.<br/>
-    /// Return a job only after its wait has completed: the state becomes final before <see cref="OnJobFinished(TJob)"/> runs and waiters are released,<br/>
-    /// so returning a job as soon as <see cref="ReusableJob.State"/> is final lets the worker touch a job that may already be rented again.
+    /// <para>
+    /// Call it once, after all waits for the job have finished and the results have been read. A final <see cref="ReusableJob.State"/> alone is not enough,
+    /// because the worker may still be using the job.
+    /// </para>
+    /// <para>
+    /// A job that is not <see cref="ReusableJobState.Completed"/> or <see cref="ReusableJobState.Aborted"/> is ignored.
+    /// Do not call it for a job rented with <see cref="ReusableJobOptions.ReturnToPoolOnCompletion"/>.
+    /// </para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="job"/> is <see langword="null"/>.</exception>
     public void Return(TJob job)
@@ -201,18 +240,20 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
     }
 
     /// <summary>
-    /// Enqueues a rented or newly created job for background processing.
+    /// Adds a job to the queue and returns immediately.
     /// </summary>
-    /// <param name="job">The job to enqueue.</param>
+    /// <param name="job">A job in the <see cref="ReusableJobState.Initial"/> state, from <see cref="Rent(ReusableJobOptions)"/> or a constructor.</param>
     /// <remarks>
-    /// The job transitions from <see cref="ReusableJobState.Initial"/> to <see cref="ReusableJobState.Pending"/>.
-    /// A stopped or disposed worker aborts the job and releases its waiters.<br/>
-    /// Jobs added to a worker created with <see cref="ExecutionCoreOptions.DelayedStart"/> stay pending until it is started or terminated.
+    /// <para>
+    /// The queue has no size limit. A finished job cannot be added again; return it and rent another one.
+    /// </para>
+    /// <para>
+    /// If the worker is terminated or disposed, the job is aborted and its waits end; this method does not throw.
+    /// A worker created with <see cref="ExecutionCoreOptions.DelayedStart"/> keeps the job pending until it is started or terminated.
+    /// </para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="job"/> is <see langword="null"/>.</exception>
-    /// <exception cref="InvalidOperationException">
-    /// <paramref name="job"/> is not in the <see cref="ReusableJobState.Initial"/> state.
-    /// </exception>
+    /// <exception cref="InvalidOperationException"><paramref name="job"/> is not in the <see cref="ReusableJobState.Initial"/> state.</exception>
     public void Add(TJob job)
     {
         ArgumentNullException.ThrowIfNull(job);
@@ -239,30 +280,31 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
     }
 
     /// <summary>
-    /// Waits indefinitely for all pending and active jobs to complete.
+    /// Waits without a time limit until no job is pending or running. Does not stop the worker.
     /// </summary>
-    /// <param name="cancellationToken">
-    /// A cancellation token that can be used to cancel the wait operation.
-    /// </param>
+    /// <param name="cancellationToken">A token that ends the wait.</param>
     /// <returns>
-    /// A task that returns <see langword="true"/> once every added job has completed or been aborted,<br/>
-    /// or <see langword="false"/> if the wait is canceled, the worker has been disposed, or the worker stops with jobs outstanding.
+    /// A task that returns <see langword="true"/> if the worker became idle; <see langword="false"/> if the wait was canceled, or if the worker was disposed or stopped with unfinished jobs.
     /// </returns>
+    /// <remarks>
+    /// Aborted jobs count as finished, so <see langword="true"/> does not mean that every job succeeded. Jobs can be added again at any time.
+    /// </remarks>
     public Task<bool> WaitForCompletionAsync(CancellationToken cancellationToken = default)
         => this.WaitForCompletionAsync(Timeout.Infinite, cancellationToken);
 
     /// <summary>
-    /// Waits for the completion of all jobs.
+    /// Waits up to the specified time until no job is pending or running. Does not stop the worker.
     /// </summary>
-    /// <param name="timeout">The maximum wait, or <see cref="Timeout.InfiniteTimeSpan"/> to wait indefinitely.</param>
-    /// <param name="cancellationToken">
-    /// A cancellation token that can be used to cancel the wait operation.
-    /// </param>
+    /// <param name="timeout">The maximum time to wait, <see cref="Timeout.InfiniteTimeSpan"/> to wait indefinitely, or <see cref="TimeSpan.Zero"/> to check once.</param>
+    /// <param name="cancellationToken">A token that ends the wait.</param>
     /// <returns>
-    /// A task that returns <see langword="true"/> once every added job has completed or been aborted;<br/>
-    /// otherwise, <see langword="false"/> on timeout, on cancellation, or if the worker has been disposed or stops with jobs outstanding.
+    /// A task that returns <see langword="true"/> if the worker became idle;
+    /// <see langword="false"/> if the timeout elapsed, the wait was canceled, or the worker was disposed or stopped with unfinished jobs.
     /// </returns>
-    /// <exception cref="ArgumentOutOfRangeException">The timeout is negative other than -1 ms, or exceeds <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="timeout"/> is negative other than -1 ms, or exceeds <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <remarks>
+    /// Aborted jobs count as finished, so <see langword="true"/> does not mean that every job succeeded. Jobs can be added again at any time.
+    /// </remarks>
     public Task<bool> WaitForCompletionAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         if (timeout == Timeout.InfiniteTimeSpan)
@@ -279,18 +321,18 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
     }
 
     /// <summary>
-    /// Waits for the completion of all jobs.
+    /// Waits up to the specified time until no job is pending or running. Does not stop the worker.
     /// </summary>
-    /// <param name="millisecondsTimeout">The number of milliseconds to wait, -1 to wait indefinitely, or 0 to check once without waiting.</param>
-    /// <param name="cancellationToken">
-    /// A cancellation token that can be used to cancel the wait operation.
-    /// </param>
+    /// <param name="millisecondsTimeout">The maximum number of milliseconds to wait, -1 to wait indefinitely, or 0 to check once.</param>
+    /// <param name="cancellationToken">A token that ends the wait.</param>
     /// <returns>
-    /// A task that returns <see langword="true"/> once every added job has completed or been aborted;<br/>
-    /// otherwise, <see langword="false"/> on timeout, on cancellation, or if the worker has been disposed or stops with jobs outstanding.
+    /// A task that returns <see langword="true"/> if the worker became idle;
+    /// <see langword="false"/> if the timeout elapsed, the wait was canceled, or the worker was disposed or stopped with unfinished jobs.
     /// </returns>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="millisecondsTimeout"/> is less than -1.</exception>
-    /// <remarks>The wait is signaled when the worker becomes idle, and re-checks the state at least once per second as a fallback.</remarks>
+    /// <remarks>
+    /// Aborted jobs count as finished, so <see langword="true"/> does not mean that every job succeeded. Jobs can be added again at any time.
+    /// </remarks>
     public async Task<bool> WaitForCompletionAsync(int millisecondsTimeout, CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(millisecondsTimeout, Timeout.Infinite);
@@ -361,10 +403,10 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
     }
 
     /// <summary>
-    /// Starts the worker once for <see cref="ExecutionSignal.Start"/>; other signals are ignored.
+    /// Starts the worker when <see cref="ExecutionSignal.Start"/> is received for the first time. Other signals are ignored.
     /// </summary>
-    /// <param name="signal">The received execution signal.</param>
-    /// <remarks>If the start is skipped because the worker is already terminated, pending jobs are aborted.</remarks>
+    /// <param name="signal">The received signal.</param>
+    /// <remarks>If the worker was terminated before it started, it does not start, and the pending jobs are aborted.</remarks>
     /// <exception cref="InvalidOperationException">The task cannot be started, for example because it was started directly instead of through this signal.</exception>
     public override void OnSignalReceived(ExecutionSignal signal)
     {
@@ -376,17 +418,15 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
     }
 
     /// <summary>
-    /// Processes a single job instance.
+    /// Processes one job. Override it to implement the work; the base implementation does nothing.
     /// </summary>
-    /// <param name="job">The job to process. The job's state will be <see cref="ReusableJobState.Running"/> when this method is called.</param>
-    /// <param name="cancellationToken">The worker's cancellation token, which is canceled when the worker is terminated or disposed.</param>
-    /// <returns>A task representing the asynchronous job processing operation.</returns>
+    /// <param name="job">The job to process. Its state is <see cref="ReusableJobState.Running"/>.</param>
+    /// <param name="cancellationToken">The token of the worker. It is canceled when the worker is terminated or disposed.</param>
+    /// <returns>A task that represents the processing. The job finishes when it completes.</returns>
     /// <remarks>
-    /// Override this method to implement custom job processing logic.<br/>
-    /// This method is called automatically by the worker when a job is dequeued from the pending queue.<br/>
-    /// Alternatively, you can provide a <c>processJob</c> delegate in the constructor; this method is then not called.<br/>
-    /// Exceptions mark the job as <see cref="ReusableJobState.Aborted"/> and do not stop other jobs.<br/>
-    /// Calls run on background threads (the worker's dedicated thread or thread-pool threads), concurrently when <see cref="MaxConcurrentTasks"/> is greater than 1.
+    /// Called on background threads, and concurrently if <see cref="MaxConcurrentTasks"/> is greater than 1.
+    /// An exception, including a cancellation, aborts the job and is not reported anywhere else.
+    /// This method is not called if a <see cref="JobProcessor"/> was passed to the constructor.
     /// </remarks>
     protected virtual Task ProcessJobAsync(TJob job, CancellationToken cancellationToken)
     {
@@ -394,13 +434,12 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
     }
 
     /// <summary>
-    /// Called when a job has completed or been aborted, before its waiters are released.
-    /// If this method throws, the job is marked <see cref="ReusableJobState.Aborted"/> and waiters are still released.
+    /// Called after each job is completed or aborted, before its waits end. Override it to handle results in one place.
     /// </summary>
-    /// <param name="job">A completed or aborted job.</param>
+    /// <param name="job">The finished job. Do not keep a reference to it.</param>
     /// <remarks>
-    /// May run concurrently and on any thread, including the caller of <see cref="Add(TJob)"/> or of disposal or termination when pending jobs are aborted.<br/>
-    /// A job rented with <see cref="ReusableJobOptions.ReturnToPoolOnCompletion"/> is returned to the pool right after this call; do not keep a reference to it.
+    /// May be called concurrently and on any thread, including the thread that adds a job to a stopped worker or that terminates or disposes the worker.
+    /// If this method throws, the job becomes <see cref="ReusableJobState.Aborted"/> and its waits still end.
     /// </remarks>
     protected virtual void OnJobFinished(TJob job)
     {
@@ -421,7 +460,7 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
     }*/
 
     /// <summary>
-    /// Called when the worker loop exits, after pending jobs are aborted and all active processors finish.
+    /// Called once when the worker stops, after all running jobs have finished and all pending jobs were aborted. Override it to clean up.
     /// </summary>
     /// <remarks>Not called if the worker is terminated or disposed before it starts.</remarks>
     protected virtual void OnTerminated()
@@ -429,12 +468,10 @@ public class ReusableJobWorker<TJob> : TaskCore<ReusableJobWorker<TJob>>, IDispo
     }
 
     /// <summary>
-    /// Releases the resources used by this worker, and aborts the pending jobs.
+    /// Terminates the worker and aborts the pending jobs. Does not wait for running jobs.
     /// </summary>
     /// <param name="disposing"><see langword="true"/> to release both managed and unmanaged resources; <see langword="false"/> to release only unmanaged resources.</param>
-    /// <remarks>
-    /// Termination is requested before pending jobs are aborted. Jobs that are already running are not awaited; they observe the canceled token.
-    /// </remarks>
+    /// <remarks>Running jobs continue and can observe the canceled token. An override must call the base method.</remarks>
     protected override void Dispose(bool disposing)
     {
         if (!this.IsDisposed)

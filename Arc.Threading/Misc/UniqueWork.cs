@@ -7,15 +7,24 @@ using System.Threading.Tasks;
 namespace Arc.Threading;
 
 /// <summary>
-/// Runs one operation at a time; overlapping callers share its task.
-/// Asynchronous work is awaited without blocking a thread. Failures propagate to all callers.
+/// Runs one fixed operation at a time on the thread pool. Callers that arrive while it is running share the same task.
 /// </summary>
+/// <remarks>
+/// Use it for work such as loading or refreshing, where every caller must wait until it is done. Use <see cref="SingleTask"/> to skip a request instead.
+/// Nothing is cached: a call after the run has finished starts a new run. Members can be called from any thread. This type does not need to be disposed.
+/// </remarks>
+/// <example>
+/// <code>
+/// var refresh = new UniqueWork(async () => await Task.Delay(10));
+/// await Task.WhenAll(refresh.Run(), refresh.Run()); // Runs once if the calls overlap.
+/// </code>
+/// </example>
 public class UniqueWork
 {
     /// <summary>
-    /// Initializes a new instance of the <see cref="UniqueWork"/> class.
+    /// Initializes a new instance of the <see cref="UniqueWork"/> class with synchronous work.
     /// </summary>
-    /// <param name="action">The work to execute.</param>
+    /// <param name="action">The work that <see cref="Run"/> executes.</param>
     /// <exception cref="ArgumentNullException"><paramref name="action"/> is <see langword="null"/>.</exception>
     public UniqueWork(Action action)
     {
@@ -24,9 +33,9 @@ public class UniqueWork
     }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="UniqueWork"/> class.
+    /// Initializes a new instance of the <see cref="UniqueWork"/> class with asynchronous work.
     /// </summary>
-    /// <param name="asyncAction">The asynchronous work to execute.</param>
+    /// <param name="asyncAction">The asynchronous work that <see cref="Run"/> executes.</param>
     /// <exception cref="ArgumentNullException"><paramref name="asyncAction"/> is <see langword="null"/>.</exception>
     public UniqueWork(Func<Task> asyncAction)
     {
@@ -35,10 +44,13 @@ public class UniqueWork
     }
 
     /// <summary>
-    /// Schedules the work on the thread pool, or joins the work already in progress.
+    /// Starts the work on the thread pool, or joins the run that is already in progress.
     /// </summary>
-    /// <returns>A task that completes when the work completes. Callers that join the work share the same task.</returns>
-    /// <remarks>The work never runs inline in this method. Once the work has finished, the next call starts a new run.</remarks>
+    /// <returns>A task that represents the run. An exception or cancellation is passed to every caller that shares it.</returns>
+    /// <remarks>
+    /// A run that you join may have started before your latest changes, so it may not include them.
+    /// Do not await this method from the work itself, because it would wait for itself.
+    /// </remarks>
     public Task Run()
     {
         using (this.syncObject.EnterScope())

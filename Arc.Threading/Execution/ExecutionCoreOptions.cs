@@ -5,32 +5,27 @@ using System;
 namespace Arc.Threading;
 
 /// <summary>
-/// Specifies startup and disposal behavior for a <see cref="TaskCore"/> or <see cref="ThreadCore"/> instance.
+/// Specifies when a <see cref="TaskCore"/>, <see cref="ThreadCore"/>, or <see cref="ReusableJobWorker{TJob}"/> starts, and whether it disposes itself.
 /// </summary>
-/// <remarks>
-/// The default behavior starts the execution immediately after initialization
-/// and disposes the execution core when the execution method exits, or when a start is skipped because the core was already canceled.<br/>
-/// Use these flags to opt out of one or more default behaviors.
-/// </remarks>
+/// <remarks>By default, a core starts in its constructor and disposes itself when its delegate exits. Combine flags to change this.</remarks>
 [Flags]
 public enum ExecutionCoreOptions : byte
 {
     /// <summary>
-    /// No options are set (default behavior).<br/>
-    /// Starts the execution immediately after the instance is initialized.<br/>
-    /// Disposes the execution core when the execution method exits or its start is skipped.
+    /// Starts immediately, and disposes the core when its delegate exits or when the start is skipped because the core was already canceled.
     /// </summary>
     None = 0,
 
     /// <summary>
-    /// Waits for <see cref="ExecutionSignal.Start"/> before starting the execution.
-    /// A delayed core that never receives the signal is not disposed automatically, even if it is canceled; its owner must dispose it.
+    /// Does not start until <see cref="ExecutionSignal.Start"/> is sent to the core or to a group that contains it.
     /// </summary>
+    /// <remarks>
+    /// A core that never receives the signal is not disposed automatically, even after it is canceled. Its owner must dispose it.
+    /// </remarks>
     DelayedStart = 1 << 0,
 
     /// <summary>
-    /// Does not dispose the execution core automatically when the execution method exits or its start is skipped.
-    /// The owner must dispose the core.
+    /// Never disposes the core automatically. The core stays in the tree after its delegate exits, and its owner must dispose it.
     /// </summary>
     NoDisposeOnCompletion = 1 << 1,
 }

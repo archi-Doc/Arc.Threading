@@ -5,14 +5,14 @@ using System.Threading.Tasks;
 namespace Arc.Threading;
 
 /// <summary>
-/// Provides an exclusive lock with synchronous and asynchronous acquisition.
+/// Defines an exclusive lock that can also be acquired asynchronously. <see cref="SemaphoreLock"/> implements it.
 /// </summary>
 public interface IAsyncLockable : ILockable
 {
     /// <summary>
-    /// Asynchronously acquires the lock and returns a scope that releases it on disposal.
+    /// Asynchronously acquires the lock and returns a scope that releases it. Use it as <c>using (await x.EnterScopeAsync())</c>.
     /// </summary>
-    /// <returns>A task that returns a scope representing the acquisition result.</returns>
+    /// <returns>A task that returns the scope. <see cref="LockScope.IsLocked"/> is <see langword="false"/> if the lock was not acquired.</returns>
     async Task<LockScope> EnterScopeAsync()
     {
         var lockTaken = await this.EnterAsync().ConfigureAwait(false);
@@ -20,8 +20,8 @@ public interface IAsyncLockable : ILockable
     }
 
     /// <summary>
-    /// Asynchronously waits to acquire an exclusive lock.
+    /// Asynchronously waits until the lock is acquired.
     /// </summary>
-    /// <returns>A task that returns <see langword="true"/> if the lock is acquired; otherwise, <see langword="false"/>.</returns>
+    /// <returns>A task that returns <see langword="true"/> if the lock was acquired. Call <see cref="ILockable.Exit"/> only in that case.</returns>
     Task<bool> EnterAsync();
 }

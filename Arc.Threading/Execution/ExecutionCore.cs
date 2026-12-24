@@ -9,24 +9,32 @@ using Arc.Collections;
 namespace Arc.Threading;
 
 /// <summary>
-/// Represents a cancellable execution unit in the execution tree.
+/// Represents a cancellable node of an execution tree. This is the base class of every execution type.
 /// </summary>
 /// <remarks>
 /// <para>
-/// <see cref="ExecutionCore"/> is the base runtime object used by the threading model to represent
-/// an active or terminable execution. It participates in a parent/child hierarchy rooted at
-/// <see cref="ExecutionRoot"/> and uses <see cref="CancellationTokenSource"/> cancellation semantics
-/// to request termination. Termination is cooperative: running work must observe <see cref="CanContinue"/>
-/// or <see cref="CancellationToken"/>.
+/// An execution is a <see cref="CancellationTokenSource"/> that also belongs to one <see cref="ExecutionRoot"/> and has a parent group.
+/// Termination requests, waits, and signals flow from a group to its children.
 /// </para>
 /// <para>
-/// Instances can be attached to an <see cref="ExecutionStack"/>, grouped under an
-/// <see cref="ExecutionGroup"/>, and optionally receive application-defined signals via
-/// <see cref="SendSignal(ExecutionSignal)"/>.
+/// Choose a type by the work to run:
+/// <see cref="TaskCore"/> for an asynchronous loop or operation, <see cref="ThreadCore"/> for blocking work on its own thread,
+/// <see cref="ReusableJobWorker{TJob}"/> for many small jobs, <see cref="ExecutionGroup"/> to control several executions together,
+/// and <see cref="TaskCompletionCore"/> for an operation that other code marks as completed.
+/// Use <see cref="ExecutionCore"/> itself only when a cancellation token tied to a parent is all you need.
 /// </para>
 /// <para>
-/// An execution created under or moved to a terminated parent is terminated immediately.
-/// A plain <see cref="ExecutionCore"/> (not a derived type) is disposed when termination cancels it.
+/// To stop an execution, call <see cref="RequestTermination(TerminationOptions)"/>, then await <see cref="WaitForTerminationAsync(TerminationOptions, CancellationToken)"/>.
+/// Termination is cooperative: running work must check <see cref="CanContinue"/>, observe <see cref="CancellationToken"/>, or use <see cref="TryDelay(TimeSpan, CancellationToken)"/>.
+/// </para>
+/// <para>
+/// <c>Dispose()</c> requests termination and removes the execution from its parent and stack. It does not wait for running work,
+/// and ancestors no longer wait for that work either, so wait first if a clean shutdown matters.
+/// An instance whose exact type is <see cref="ExecutionCore"/> disposes itself when its termination is requested.
+/// </para>
+/// <para>
+/// The inherited <see cref="CancellationTokenSource.Cancel()"/> and <see cref="CancellationTokenSource.CancelAfter(TimeSpan)"/> cancel only this execution, not its descendants.
+/// An execution created under, or moved to, a terminated parent is terminated immediately. Members can be called from any thread.
 /// </para>
 /// </remarks>
 [DebuggerDisplay("{ToString()}")]
@@ -51,36 +59,41 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
 #pragma warning restore SA1307 // Accessible fields should begin with upper-case letter
 
     /// <summary>
-    /// Gets the execution root that owns this execution tree.
+    /// Gets the root of the tree that this execution belongs to. It never changes, even after the execution is detached or disposed.
     /// </summary>
     public ExecutionRoot Root { get; }
 
     /// <summary>
-    /// Gets or sets a display name for this execution.
+    /// Gets or sets the display name. The default is an empty string (<c>"Root"</c> for the root).
     /// </summary>
+    /// <remarks>
+    /// <see cref="ExecutionGroup.GetOrAddGroup(bool, string)"/> finds groups by this name. The name is not applied to the underlying thread.
+    /// </remarks>
     public string Name { get; set; } = string.Empty;
 
     /// <summary>
-    /// Gets the <see cref="Arc.Threading.ExecutionStack"/> this execution belongs to, or <see langword="null"/> if it belongs to none.
+    /// Gets the <see cref="ExecutionStack"/> this execution is on, or <see langword="null"/> if it is on none.
     /// </summary>
-    /// <remarks>An execution belongs to at most one stack. Disposal removes it from the stack.</remarks>
+    /// <remarks>An execution is on at most one stack. Disposal removes it from the stack.</remarks>
     public ExecutionStack? Stack { get; internal set; } // Root.SyncObject
 
     /// <summary>
-    /// Gets or sets the parent execution group.
+    /// Gets or sets the parent group. Setting it moves this execution within the same root.
     /// </summary>
     /// <value>
     /// The parent group, or <see langword="null"/> for the root and for detached or disposed executions.
     /// </value>
     /// <remarks>
-    /// Setting this property moves this execution within the same root, under <c>Root.SyncObject</c> synchronization.
-    /// The stack membership is not changed.<br/>
-    /// The operation rejects invalid relationships such as self-parenting, cycles, and cross-root moves.<br/>
-    /// If the new parent is terminated, termination of this execution is requested immediately.<br/>
-    /// Setting <see langword="null"/> detaches this execution. Setting the current parent, or the parent of the root, has no effect.
+    /// <para>
+    /// Setting <see langword="null"/> detaches this execution: it keeps running, but ancestors no longer terminate it, signal it, or wait for it.
+    /// </para>
+    /// <para>
+    /// If the new parent is terminated, termination of this execution is requested immediately. The stack is not changed.
+    /// Setting the current parent, or setting the parent of the root, has no effect.
+    /// </para>
     /// </remarks>
     /// <exception cref="InvalidOperationException">
-    /// Thrown for self-parenting, cycles, or cross-root moves.
+    /// The new parent is this execution or one of its descendants, or belongs to a different root.
     /// </exception>
     /// <exception cref="ObjectDisposedException">This execution or the new parent has been disposed.</exception>
     public ExecutionGroup? Parent
@@ -136,41 +149,46 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
     }
 
     /// <summary>
-    /// Gets or sets the identifier of this execution.
+    /// Gets or sets the identifier used by <see cref="ExecutionGroup.FindChild(int)"/> and <see cref="ExecutionStack.Find(int)"/>.
     /// </summary>
     /// <remarks>
-    /// On creation, a nonzero value from a process-wide counter is assigned, so identifiers are unique within the process.
-    /// The root uses 0. Disposal resets the identifier to 0.
-    /// Uniqueness is not enforced for values set explicitly.
+    /// A new execution gets a nonzero value that is unique within the process. The root uses 0, and disposal resets the value to 0.
+    /// Uniqueness is not checked for a value that you set.
     /// </remarks>
     public int Id { get; set; }
 
     /// <summary>
-    /// Gets a value indicating whether this is the execution root.
+    /// Gets a value indicating whether this execution is the <see cref="ExecutionRoot"/> of its tree.
     /// </summary>
     public bool IsRoot => ReferenceEquals(this, this.Root); // this.Id == 0;
 
     /// <summary>
-    /// Gets or sets a value indicating whether recursive termination and waiting skip this execution when it is a descendant.
+    /// Gets or sets a value indicating whether termination requests and waits on an ancestor skip this execution and its subtree.
     /// </summary>
     /// <remarks>
-    /// An independent descendant and its subtree are skipped unless <see cref="TerminationOptions.IncludeIndependent"/> is specified.
-    /// Direct requests to this execution still apply, and groups still forward signals to it.
-    /// Parent disposal detaches independent children without canceling them.
+    /// <para>
+    /// Use it for work that must outlive its siblings. Specify <see cref="TerminationOptions.IncludeIndependent"/> to include independent descendants.
+    /// Requests and waits made directly on this execution are not affected, and groups still forward signals to it.
+    /// </para>
+    /// <para>
+    /// Disposing the parent group detaches an independent child without canceling it, so terminate it yourself.
+    /// Disposing the <see cref="ExecutionRoot"/> cancels independent descendants too.
+    /// </para>
     /// </remarks>
     public bool IsIndependent { get; set; }
 
     /// <summary>
-    /// Gets a value indicating whether this execution can continue running, that is, whether termination has not been requested.
+    /// Gets a value indicating whether the work may continue. It becomes <see langword="false"/> once termination is requested.
     /// </summary>
+    /// <remarks>Check this in synchronous loops. In asynchronous loops, <see cref="TryDelay(TimeSpan, CancellationToken)"/> checks it while waiting.</remarks>
     public virtual bool CanContinue => !this.IsCancellationRequested;
 
     /// <summary>
-    /// Gets a value indicating whether this execution is terminated.<br/>
-    /// The base implementation returns <see langword="true"/> once cancellation has been requested.
+    /// Gets a value indicating whether this execution has terminated.
     /// </summary>
     /// <remarks>
-    /// <see cref="TaskCore"/> and <see cref="ThreadCore"/> override this to report whether their delegate has finished or will never run.
+    /// <see cref="TaskCore"/> and <see cref="ThreadCore"/> report <see langword="true"/> once their delegate has exited, or if it will never run because of a cancellation before the start.
+    /// Other executions have no work of their own, so they report <see langword="true"/> as soon as cancellation is requested.
     /// <see cref="WaitForTerminationAsync(TimeSpan, TerminationOptions, CancellationToken)"/> waits for this value.
     /// </remarks>
     public virtual bool IsTerminated => this.IsCancellationRequested;
@@ -181,35 +199,33 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
     public bool IsDisposed => Volatile.Read(ref this.disposed);
 
     /// <summary>
-    /// Gets the <see cref="System.Threading.CancellationToken"/> associated with this execution.
+    /// Gets the token that is canceled when termination of this execution is requested. Pass it to cancellable operations.
     /// </summary>
     /// <remarks>
-    /// The token is canceled when termination of this execution is requested.
-    /// Use <see cref="ExecutionExtensions.AsExecutionCore(System.Threading.CancellationToken)"/> to recover this execution from the token.
+    /// <see cref="ExecutionExtensions.AsExecutionCore(System.Threading.CancellationToken)"/> recovers this execution from the token.
     /// Unlike <see cref="CancellationTokenSource.Token"/>, this property does not throw after disposal.
     /// </remarks>
     public CancellationToken CancellationToken => ExecutionExtensions.ToCancellationToken(this);
 
     /// <summary>
-    /// Gets the <see cref="System.Threading.CancellationToken"/> associated with this execution.<br/>
-    /// This property hides <see cref="CancellationTokenSource.Token"/> and returns the same token as <see cref="CancellationToken"/>.
+    /// Gets the same token as <see cref="CancellationToken"/>.
     /// </summary>
-    /// <remarks>Unlike <see cref="CancellationTokenSource.Token"/>, this property does not throw after disposal.</remarks>
+    /// <remarks>This property hides <see cref="CancellationTokenSource.Token"/> and, unlike it, does not throw after disposal.</remarks>
     public new CancellationToken Token => ExecutionExtensions.ToCancellationToken(this);
 
     #endregion
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="ExecutionCore"/> class.
+    /// Initializes a new instance of the <see cref="ExecutionCore"/> class and attaches it to a parent group.
     /// </summary>
-    /// <param name="parent">The parent group that owns this execution.</param>
+    /// <param name="parent">The parent group. An <see cref="ExecutionRoot"/> is also a group.</param>
     /// <param name="signalHandler">
-    /// An optional handler that <see cref="SendSignal(ExecutionSignal)"/> invokes instead of <see cref="OnSignalReceived(ExecutionSignal)"/>.
+    /// An optional handler for signals. <see cref="SendSignal(ExecutionSignal)"/> calls it instead of <see cref="OnSignalReceived(ExecutionSignal)"/>.
     /// </param>
     /// <exception cref="ArgumentNullException"><paramref name="parent"/> is <see langword="null"/>.</exception>
     /// <exception cref="ObjectDisposedException"><paramref name="parent"/> has been disposed.</exception>
     /// <remarks>
-    /// If <paramref name="parent"/> is terminated, termination of this execution is requested before the constructor returns.
+    /// If <paramref name="parent"/> is terminated, this execution is terminated before the constructor returns.
     /// An instance whose exact type is <see cref="ExecutionCore"/> is then also disposed.
     /// </remarks>
     public ExecutionCore(ExecutionGroup parent, ExecutionSignalHandler? signalHandler = default)
@@ -218,19 +234,19 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
     }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="ExecutionCore"/> class.
+    /// Initializes a new instance of the <see cref="ExecutionCore"/> class, attaches it to a parent group, and sets its independence.
     /// </summary>
-    /// <param name="parent">The parent group that owns this execution.</param>
+    /// <param name="parent">The parent group. An <see cref="ExecutionRoot"/> is also a group.</param>
     /// <param name="isIndependent">
-    /// Whether recursive termination and waiting skip this execution by default. See <see cref="IsIndependent"/>.
+    /// <see langword="true"/> to exclude this execution from termination requests and waits on its ancestors. See <see cref="IsIndependent"/>.
     /// </param>
     /// <param name="signalHandler">
-    /// An optional handler that <see cref="SendSignal(ExecutionSignal)"/> invokes instead of <see cref="OnSignalReceived(ExecutionSignal)"/>.
+    /// An optional handler for signals. <see cref="SendSignal(ExecutionSignal)"/> calls it instead of <see cref="OnSignalReceived(ExecutionSignal)"/>.
     /// </param>
     /// <exception cref="ArgumentNullException"><paramref name="parent"/> is <see langword="null"/>.</exception>
     /// <exception cref="ObjectDisposedException"><paramref name="parent"/> has been disposed.</exception>
     /// <remarks>
-    /// If <paramref name="parent"/> is terminated, termination of this execution is requested before the constructor returns.
+    /// If <paramref name="parent"/> is terminated, this execution is terminated before the constructor returns.
     /// An instance whose exact type is <see cref="ExecutionCore"/> is then also disposed.
     /// </remarks>
     public ExecutionCore(ExecutionGroup parent, bool isIndependent, ExecutionSignalHandler? signalHandler = default)
@@ -290,28 +306,43 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
     }
 
     /// <summary>
-    /// Asynchronously waits for the specified duration or cancellation.
+    /// Waits for the specified time, and ends early without throwing if termination of this execution is requested.
     /// </summary>
     /// <param name="millisecondsDelay">The number of milliseconds to wait, or <see cref="Timeout.Infinite"/> to wait until canceled.</param>
-    /// <param name="cancellationToken">An additional cancellation token that can be used to cancel the delay.</param>
-    /// <returns><see langword="true"/> if the delay elapsed; <see langword="false"/> if termination of this execution was requested<br/>
-    /// or <paramref name="cancellationToken"/> was canceled before the delay elapsed.</returns>
+    /// <param name="cancellationToken">An additional token that ends the wait.</param>
+    /// <returns>
+    /// <see langword="true"/> if the time elapsed; <see langword="false"/> if termination was requested or <paramref name="cancellationToken"/> was canceled.
+    /// </returns>
     /// <exception cref="ArgumentOutOfRangeException">
     /// <paramref name="millisecondsDelay"/> is negative other than <see cref="Timeout.Infinite"/>.
     /// </exception>
+    /// <remarks>See <see cref="TryDelay(TimeSpan, CancellationToken)"/> for the usual loop.</remarks>
     public Task<bool> TryDelay(int millisecondsDelay, CancellationToken cancellationToken = default)
         => this.TryDelay(TimeSpan.FromMilliseconds(millisecondsDelay), cancellationToken);
 
     /// <summary>
-    /// Asynchronously waits for the specified duration or cancellation.
+    /// Waits for the specified time, and ends early without throwing if termination of this execution is requested.
     /// </summary>
-    /// <param name="delay">The duration to wait, or <see cref="Timeout.InfiniteTimeSpan"/> to wait until canceled.</param>
-    /// <param name="cancellationToken">An additional cancellation token that can be used to cancel the delay.</param>
-    /// <returns><see langword="true"/> if the delay elapsed; <see langword="false"/> if termination of this execution was requested<br/>
-    /// or <paramref name="cancellationToken"/> was canceled before the delay elapsed.</returns>
+    /// <param name="delay">The time to wait, or <see cref="Timeout.InfiniteTimeSpan"/> to wait until canceled.</param>
+    /// <param name="cancellationToken">An additional token that ends the wait.</param>
+    /// <returns>
+    /// <see langword="true"/> if the time elapsed; <see langword="false"/> if termination was requested or <paramref name="cancellationToken"/> was canceled.
+    /// </returns>
     /// <exception cref="ArgumentOutOfRangeException">
     /// <paramref name="delay"/> is negative other than <see cref="Timeout.InfiniteTimeSpan"/>, or exceeds the range supported by <see cref="Task.Delay(TimeSpan)"/>.
     /// </exception>
+    /// <example>
+    /// The usual loop of a periodic task:
+    /// <code>
+    /// _ = new TaskCore(root, async core =>
+    /// {
+    ///     while (await core.TryDelay(TimeSpan.FromSeconds(1)))
+    ///     {
+    ///         Console.WriteLine("Tick");
+    ///     }
+    /// });
+    /// </code>
+    /// </example>
     public async Task<bool> TryDelay(TimeSpan delay, CancellationToken cancellationToken = default)
     {
         if (delay < TimeSpan.Zero && delay != Timeout.InfiniteTimeSpan)
@@ -340,23 +371,21 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
     }
 
     /// <summary>
-    /// Asynchronously waits for the termination of the execution.<br/>
-    /// Note that you need to call <see cref="RequestTermination(TerminationOptions)"/> to terminate the execution.
+    /// Waits without a time limit until this execution, or the work under this group, has terminated. Does not request termination.
     /// </summary>
-    /// <param name="options">Options controlling which descendants to wait for.</param>
-    /// <param name="cancellationToken">An additional token that can cancel the wait operation.</param>
+    /// <param name="options">Selects whether independent descendants are waited for.</param>
+    /// <param name="cancellationToken">A token that ends the wait. It does not affect the execution.</param>
     /// <returns><see langword="true"/> if termination was observed; <see langword="false"/> if <paramref name="cancellationToken"/> was canceled first.</returns>
     /// <remarks>See <see cref="WaitForTerminationAsync(TimeSpan, TerminationOptions, CancellationToken)"/> for what is waited for.</remarks>
     public Task<bool> WaitForTerminationAsync(TerminationOptions options = default, CancellationToken cancellationToken = default)
         => this.WaitForTerminationAsync(Timeout.InfiniteTimeSpan, options, cancellationToken);
 
     /// <summary>
-    /// Asynchronously waits for the termination of the execution.<br/>
-    /// Note that you need to call <see cref="RequestTermination(TerminationOptions)"/> to terminate the execution.
+    /// Waits up to the specified time until this execution, or the work under this group, has terminated. Does not request termination.
     /// </summary>
-    /// <param name="millisecondsTimeout">The maximum number of milliseconds to wait, or <see cref="Timeout.Infinite"/> to wait indefinitely.</param>
-    /// <param name="options">Options controlling which descendants to wait for.</param>
-    /// <param name="cancellationToken">An additional cancellation token to cancel the wait operation.</param>
+    /// <param name="millisecondsTimeout">The maximum number of milliseconds to wait, <see cref="Timeout.Infinite"/> to wait indefinitely, or 0 to check once.</param>
+    /// <param name="options">Selects whether independent descendants are waited for.</param>
+    /// <param name="cancellationToken">A token that ends the wait. It does not affect the execution.</param>
     /// <returns><see langword="true"/> if termination was observed; <see langword="false"/> if the timeout elapsed or <paramref name="cancellationToken"/> was canceled first.</returns>
     /// <exception cref="ArgumentOutOfRangeException">
     /// <paramref name="millisecondsTimeout"/> is negative other than <see cref="Timeout.Infinite"/>.
@@ -366,22 +395,30 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
         => this.WaitForTerminationAsync(TimeSpan.FromMilliseconds(millisecondsTimeout), options, cancellationToken);
 
     /// <summary>
-    /// Asynchronously waits for the termination of the execution.<br/>
-    /// Note that you need to call <see cref="RequestTermination(TerminationOptions)"/> to terminate the execution.
+    /// Waits up to the specified time until this execution, or the work under this group, has terminated. Does not request termination.
     /// </summary>
-    /// <param name="timeout">The maximum time to wait, or <see cref="Timeout.InfiniteTimeSpan"/> to wait indefinitely. <see cref="TimeSpan.Zero"/> checks once without waiting.</param>
-    /// <param name="options">Options controlling which descendants to wait for.</param>
-    /// <param name="cancellationToken">An additional cancellation token to cancel the wait operation.</param>
+    /// <param name="timeout">The maximum time to wait, <see cref="Timeout.InfiniteTimeSpan"/> to wait indefinitely, or <see cref="TimeSpan.Zero"/> to check once.</param>
+    /// <param name="options">Selects whether independent descendants are waited for.</param>
+    /// <param name="cancellationToken">A token that ends the wait. It does not affect the execution.</param>
     /// <returns><see langword="true"/> if termination was observed; <see langword="false"/> if the timeout elapsed or <paramref name="cancellationToken"/> was canceled first.</returns>
     /// <exception cref="ArgumentOutOfRangeException">
-    /// Thrown when <paramref name="timeout"/> is negative and not <see cref="Timeout.InfiniteTimeSpan"/>.
+    /// <paramref name="timeout"/> is negative other than <see cref="Timeout.InfiniteTimeSpan"/>.
     /// </exception>
     /// <remarks>
-    /// A non-group execution is waited for until <see cref="IsTerminated"/> is <see langword="true"/>.<br/>
-    /// Groups are containers: for a group, this waits for its attached non-group descendants, and the group's own state is ignored.
-    /// Independent descendants and their subtrees are skipped unless <see cref="TerminationOptions.IncludeIndependent"/> is specified.<br/>
-    /// Executions detached from the tree, for example by disposal, are not waited for.
-    /// The state is polled at intervals of about 10 milliseconds.
+    /// <para>
+    /// Call <see cref="RequestTermination(TerminationOptions)"/> first; otherwise this waits until the work ends by itself.
+    /// A non-group execution is waited for until <see cref="IsTerminated"/> is <see langword="true"/>.
+    /// A group is only a container: its non-group descendants are waited for, and its own state is ignored, so an empty group counts as terminated.
+    /// </para>
+    /// <para>
+    /// Independent descendants and their subtrees are skipped unless <see cref="TerminationOptions.IncludeIndependent"/> is specified.
+    /// Executions that were detached or disposed are no longer in the tree and are not waited for.
+    /// <see cref="ExecutionRoot"/> also terminates its <see cref="ExecutionRoot.BaseGroup"/> in this method.
+    /// </para>
+    /// <para>
+    /// The result does not tell whether the work succeeded. Do not await this from the work that is being waited for, because it would wait for itself.
+    /// The state is checked about every 10 milliseconds.
+    /// </para>
     /// </remarks>
     public virtual async Task<bool> WaitForTerminationAsync(TimeSpan timeout, TerminationOptions options = default, CancellationToken cancellationToken = default)
     {
@@ -470,13 +507,14 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
     }
 
     /// <summary>
-    /// Sends a signal to this execution.
+    /// Sends a signal to this execution. For a group, the signal is forwarded to all children by default.
     /// </summary>
-    /// <param name="signal">The signal payload to dispatch.</param>
+    /// <param name="signal">The signal to send.</param>
     /// <remarks>
-    /// If a custom signal handler was provided at construction time, that handler is invoked;
-    /// otherwise <see cref="OnSignalReceived(ExecutionSignal)"/> is called. For a group, a custom handler replaces forwarding to its children.<br/>
-    /// The signal is processed synchronously on the calling thread, and exceptions thrown while processing it propagate to the caller.
+    /// Calls the signal handler passed to the constructor, or <see cref="OnSignalReceived(ExecutionSignal)"/> if there is none.
+    /// A handler on a group therefore replaces forwarding to its children.
+    /// The signal is processed synchronously on the calling thread, and exceptions propagate to the caller.
+    /// Only <see cref="ExecutionSignal.Start"/> has a built-in effect; use <see cref="RequestTermination(TerminationOptions)"/> to cancel.
     /// </remarks>
     public void SendSignal(ExecutionSignal signal)
     {
@@ -491,28 +529,33 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
     }
 
     /// <summary>
-    /// Called when a signal is delivered and no external signal handler was supplied.
+    /// Handles a signal sent by <see cref="SendSignal(ExecutionSignal)"/>. Override it to react to signals; do not call it directly.
     /// </summary>
     /// <param name="signal">The received signal.</param>
     /// <remarks>
-    /// The base implementation does nothing. Override in derived types to react to signals.
+    /// The base implementation does nothing. It is not called if a signal handler was passed to the constructor.
+    /// When you override it in a type derived from <see cref="TaskCore"/>, <see cref="ThreadCore"/>, or <see cref="ExecutionGroup"/>,
+    /// call the base method to keep the start handling or the forwarding to children.
     /// </remarks>
     public virtual void OnSignalReceived(ExecutionSignal signal)
     {
     }
 
     /// <summary>
-    /// Requests termination for this execution and its descendants.
+    /// Requests termination of this execution and its descendants, and returns without waiting for running work.
     /// </summary>
     /// <param name="options">
-    /// Options selecting which descendants are canceled. By default, independent descendants and their subtrees are skipped.
+    /// Selects whether independent descendants are included. By default, they and their subtrees are skipped.
     /// </param>
     /// <remarks>
-    /// This execution is canceled even if it is independent. Child executions are canceled recursively unless independent.
-    /// Executions attached during termination are also canceled. Calling this method again cancels only executions that are not yet canceled; it has no effect after disposal.<br/>
-    /// Cancellation callbacks run synchronously on the calling thread. Their exceptions are ignored so that termination can continue.
-    /// An instance whose exact type is <see cref="ExecutionCore"/> is disposed right after it is canceled.<br/>
-    /// This method does not wait for running work; use <see cref="WaitForTerminationAsync(TimeSpan, TerminationOptions, CancellationToken)"/>.
+    /// <para>
+    /// This cancels <see cref="CancellationToken"/> of each target. This execution itself is always canceled, even if it is independent.
+    /// Executions attached during the request are canceled too. Repeated calls are harmless, and calls after disposal have no effect.
+    /// </para>
+    /// <para>
+    /// Cancellation callbacks run synchronously on the calling thread, and their exceptions are ignored.
+    /// Use <see cref="WaitForTerminationAsync(TimeSpan, TerminationOptions, CancellationToken)"/> to wait until the work has exited.
+    /// </para>
     /// </remarks>
     public void RequestTermination(TerminationOptions options = default)
     {
@@ -525,20 +568,20 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
     }
 
     /// <summary>
-    /// Returns a compact debug string for this execution.
+    /// Returns a short string for debugging.
     /// </summary>
-    /// <returns>A display string containing the name and the lower 16 bits of the identifier in hexadecimal.</returns>
+    /// <returns>The name and the lower 16 bits of the identifier in hexadecimal.</returns>
     public override string ToString()
     {
         return $"Core {this.Name} {(ushort)this.Id:x4}"; // Display only the lower 16 bits to keep DebuggerDisplay compact.
     }
 
     /// <summary>
-    /// Validates an execution delegate before attaching the execution to its parent.
+    /// Checks the arguments of a derived constructor before the execution is attached to its parent.
     /// </summary>
-    /// <param name="parent">The owning group.</param>
+    /// <param name="parent">The parent group.</param>
     /// <param name="method">The execution delegate.</param>
-    /// <returns>The validated parent group.</returns>
+    /// <returns><paramref name="parent"/>, so that the call can be used in a <c>base(...)</c> argument.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="parent"/> or <paramref name="method"/> is <see langword="null"/>.</exception>
     protected static ExecutionGroup ValidateArguments(ExecutionGroup parent, Delegate method)
     {
@@ -548,16 +591,18 @@ public class ExecutionCore : CancellationTokenSource, IDisposable
     }
 
     /// <summary>
-    /// Releases the resources used by this execution.<br/>
-    /// This execution is removed from its parent and stack, and termination is requested.
-    /// Non-independent descendants are canceled, then detached from their parents and stacks; independent children are detached without cancellation.
-    /// Running threads and tasks are not joined.
+    /// Requests termination, removes this execution from its parent and stack, and releases its resources. Does not wait for running work.
     /// </summary>
     /// <param name="disposing"><see langword="true"/> to release both managed and unmanaged resources; <see langword="false"/> to release only unmanaged resources.</param>
     /// <remarks>
-    /// Detached descendants are not disposed, except instances whose exact type is <see cref="ExecutionCore"/>.
-    /// Task and thread cores dispose themselves when their delegates exit, unless <see cref="ExecutionCoreOptions.NoDisposeOnCompletion"/> is set.<br/>
-    /// The identifiers of this execution and its non-independent descendants are reset to 0. Subsequent calls have no effect.
+    /// <para>
+    /// Non-independent descendants are canceled and detached. They are not disposed by this method, but types that dispose themselves still do so,
+    /// such as thread and task cores when their delegates exit. Independent children are detached without being canceled.
+    /// </para>
+    /// <para>
+    /// The identifiers of this execution and its non-independent descendants are reset to 0. Repeated calls have no effect.
+    /// An override must call the base method.
+    /// </para>
     /// </remarks>
     protected override void Dispose(bool disposing)
     {

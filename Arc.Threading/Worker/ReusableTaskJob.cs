@@ -8,12 +8,23 @@ using System.Threading.Tasks;
 namespace Arc.Threading;
 
 /// <summary>
-/// Represents a reusable job that uses task-based asynchronous waiting.
+/// Represents a job for <see cref="ReusableJobWorker{TJob}"/> that callers can await. This is the recommended base class for jobs.
 /// </summary>
 /// <remarks>
-/// Completion includes aborted jobs; inspect <see cref="ReusableJob.State"/> for the outcome.
-/// Canceling or timing out a wait does not cancel job processing. Finish all waits before returning the job to its pool.
+/// A wait ends when the job is completed or aborted, so check <see cref="ReusableJob.State"/> afterwards. Exceptions thrown while processing the job are not passed to the waiter.
+/// Canceling or timing out a wait does not cancel the job.
+/// Return the job with <see cref="ReusableJobWorker{TJob}.Return(TJob)"/> only after all waits have finished.
 /// </remarks>
+/// <example>
+/// <code>
+/// public record class SquareJob : ReusableTaskJob
+/// {
+///     public int Input { get; set; }
+///
+///     public int Output { get; set; }
+/// }
+/// </code>
+/// </example>
 public record class ReusableTaskJob : ReusableJob
 {
     private static readonly TaskCompletionSource UnreadMarker = new(); // Not completed, and the task has not been read yet.
@@ -29,10 +40,9 @@ public record class ReusableTaskJob : ReusableJob
     }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="ReusableTaskJob"/> class as a copy of another job.<br/>
-    /// The copy starts in the <see cref="ReusableJobState.Initial"/> state with its own completion source.
+    /// Initializes a new instance of the <see cref="ReusableTaskJob"/> class for a <c>with</c> expression.
     /// </summary>
-    /// <param name="original">The job to copy. Its state, options, and completion source are not copied.</param>
+    /// <param name="original">The copied job. Its state, options, and task are not copied.</param>
     /// <exception cref="ArgumentNullException"><paramref name="original"/> is <see langword="null"/>.</exception>
     protected ReusableTaskJob(ReusableTaskJob original)
         : base(original)
@@ -40,13 +50,13 @@ public record class ReusableTaskJob : ReusableJob
     }
 
     /// <summary>
-    /// Gets the <see cref="System.Threading.Tasks.Task"/> associated with this reusable job.
+    /// Gets a task that completes successfully when the job is completed or aborted.
     /// </summary>
-    /// <value>
-    /// The task that completes when the job is completed or aborted. Inspect <see cref="ReusableJob.State"/> for the outcome.
-    /// </value>
-    /// <remarks>Every read returns the same task until the job is returned to the pool. A completion source is allocated only if the first read precedes completion.</remarks>
-    /// <exception cref="InvalidOperationException">The job has no synchronization primitive: it has been returned to the pool, or it may have been rented with <see cref="ReusableJobOptions.ReturnToPoolOnCompletion"/>.</exception>
+    /// <remarks>
+    /// The task never fails; check <see cref="ReusableJob.State"/> for the outcome. Each rental has its own task, so do not keep it after returning the job.
+    /// Do not use this property for a job rented with <see cref="ReusableJobOptions.ReturnToPoolOnCompletion"/>.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">The job was returned to the pool, or was reused from it with <see cref="ReusableJobOptions.ReturnToPoolOnCompletion"/>.</exception>
     public Task Task
     {
         get
@@ -72,34 +82,32 @@ public record class ReusableTaskJob : ReusableJob
     }
 
     /// <summary>
-    /// Asynchronously waits until this job completes or is aborted.
+    /// Asynchronously waits until the job is completed or aborted.
     /// </summary>
-    /// <param name="cancellationToken">A token used to cancel the wait operation.</param>
-    /// <returns>
-    /// A task that completes when the job finishes, or is canceled if <paramref name="cancellationToken"/> is canceled.
-    /// </returns>
-    /// <exception cref="InvalidOperationException">The job has no synchronization primitive: it has been returned to the pool, or it may have been rented with <see cref="ReusableJobOptions.ReturnToPoolOnCompletion"/>.</exception>
+    /// <param name="cancellationToken">A token that cancels the wait, but not the job.</param>
+    /// <returns>A task that completes when the job finishes, or is canceled if <paramref name="cancellationToken"/> is canceled.</returns>
+    /// <exception cref="InvalidOperationException">The job was returned to the pool, or was reused from it with <see cref="ReusableJobOptions.ReturnToPoolOnCompletion"/>.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled. The returned task throws it.</exception>
     public Task WaitAsync(CancellationToken cancellationToken = default)
         => this.Task.WaitAsync(cancellationToken);
 
     /// <summary>
-    /// Asynchronously waits until this job completes or is aborted, with a timeout and optional cancellation.
+    /// Asynchronously waits up to the specified time until the job is completed or aborted.
     /// </summary>
-    /// <param name="timeout">The maximum wait, or <see cref="Timeout.InfiniteTimeSpan"/> to wait indefinitely.</param>
-    /// <param name="cancellationToken">A token used to cancel the wait operation.</param>
-    /// <returns>
-    /// A task that completes when the job finishes, is canceled if <paramref name="cancellationToken"/> is canceled,<br/>
-    /// or faults with a <see cref="TimeoutException"/> if <paramref name="timeout"/> elapses.
-    /// </returns>
-    /// <exception cref="InvalidOperationException">The job has no synchronization primitive: it has been returned to the pool, or it may have been rented with <see cref="ReusableJobOptions.ReturnToPoolOnCompletion"/>.</exception>
+    /// <param name="timeout">The maximum time to wait, or <see cref="Timeout.InfiniteTimeSpan"/> to wait indefinitely.</param>
+    /// <param name="cancellationToken">A token that cancels the wait, but not the job.</param>
+    /// <returns>A task that completes when the job finishes. It throws on timeout and cancellation.</returns>
+    /// <exception cref="TimeoutException"><paramref name="timeout"/> elapsed. The returned task throws it.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled. The returned task throws it.</exception>
+    /// <exception cref="InvalidOperationException">The job was returned to the pool, or was reused from it with <see cref="ReusableJobOptions.ReturnToPoolOnCompletion"/>.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="timeout"/> is negative other than -1 ms, or exceeds 4,294,967,294 milliseconds.</exception>
     public Task WaitAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
         => this.Task.WaitAsync(timeout, cancellationToken);
 
     /// <summary>
-    /// Returns an identity-based hash code that does not change when the completion source is replaced.
+    /// Gets a hash code that identifies this instance and does not change.
     /// </summary>
-    /// <returns>The hash code of the base job.</returns>
+    /// <returns>The hash code.</returns>
     public override int GetHashCode()
         => base.GetHashCode();
 
@@ -132,7 +140,7 @@ public record class ReusableTaskJob : ReusableJob
     }
 
     /// <summary>
-    /// Appends the members of the base job. <see cref="Task"/> is omitted because it throws for pooled jobs.
+    /// Appends the members for <c>ToString()</c>. <see cref="Task"/> is omitted because it throws for pooled jobs.
     /// </summary>
     /// <param name="builder">The builder that receives the members.</param>
     /// <returns><see langword="true"/> if members were appended; otherwise, <see langword="false"/>.</returns>

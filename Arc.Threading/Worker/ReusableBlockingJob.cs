@@ -6,15 +6,13 @@ using System.Threading;
 namespace Arc.Threading;
 
 /// <summary>
-/// Represents a reusable worker job that supports synchronous waiting for completion.
+/// Represents a job for <see cref="ReusableJobWorker{TJob}"/> that callers can wait for by blocking a thread.
 /// </summary>
 /// <remarks>
-/// This job type reuses one <see cref="ManualResetEventSlim"/> across rentals.<br/>
-/// All waiters must finish before the job is returned to the pool.<br/>
-/// Completion includes aborted jobs; inspect <see cref="ReusableJob.State"/> for the outcome.<br/>
-/// Canceling or timing out a wait does not cancel job processing.<br/>
-/// Call <see cref="Wait(CancellationToken)"/> or <see cref="Wait(TimeSpan, CancellationToken)"/> to block until completion.<br/>
-/// If asynchronous waiting is acceptable, <see cref="ReusableTaskJob"/> is recommended.
+/// Use it only if the caller cannot be asynchronous; otherwise, use <see cref="ReusableTaskJob"/>.
+/// A wait ends when the job is completed or aborted, so check <see cref="ReusableJob.State"/> afterwards. Exceptions thrown while processing the job are not passed to the waiter.
+/// Canceling or timing out a wait does not cancel the job.
+/// Return the job with <see cref="ReusableJobWorker{TJob}.Return(TJob)"/> only after all waits have finished.
 /// </remarks>
 public record class ReusableBlockingJob : ReusableJob
 {
@@ -28,10 +26,9 @@ public record class ReusableBlockingJob : ReusableJob
     }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="ReusableBlockingJob"/> class as a copy of another job.<br/>
-    /// The copy starts in the <see cref="ReusableJobState.Initial"/> state with its own wait handle.
+    /// Initializes a new instance of the <see cref="ReusableBlockingJob"/> class for a <c>with</c> expression.
     /// </summary>
-    /// <param name="original">The job to copy. Its state, options, and wait handle are not copied.</param>
+    /// <param name="original">The copied job. Its state, options, and wait handle are not copied.</param>
     /// <exception cref="ArgumentNullException"><paramref name="original"/> is <see langword="null"/>.</exception>
     protected ReusableBlockingJob(ReusableBlockingJob original)
         : base(original)
@@ -39,12 +36,10 @@ public record class ReusableBlockingJob : ReusableJob
     }
 
     /// <summary>
-    /// Blocks the calling thread until this job completes or is aborted.
+    /// Blocks the calling thread until the job is completed or aborted.
     /// </summary>
-    /// <param name="cancellationToken">
-    /// A token that can be used to cancel the wait operation.
-    /// </param>
-    /// <exception cref="InvalidOperationException">The job has no synchronization primitive (it has been returned to the pool).</exception>
+    /// <param name="cancellationToken">A token that cancels the wait, but not the job.</param>
+    /// <exception cref="InvalidOperationException">The job was returned to the pool.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     public void Wait(CancellationToken cancellationToken = default)
     {
@@ -57,14 +52,14 @@ public record class ReusableBlockingJob : ReusableJob
     }
 
     /// <summary>
-    /// Blocks the calling thread until this job completes or is aborted, a timeout expires, or cancellation is requested.
+    /// Blocks the calling thread up to the specified time until the job is completed or aborted.
     /// </summary>
-    /// <param name="timeout">The maximum time to wait for the job to complete, or <see cref="Timeout.InfiniteTimeSpan"/> to wait indefinitely.</param>
-    /// <param name="cancellationToken">A token that can be used to cancel the wait operation.</param>
+    /// <param name="timeout">The maximum time to wait, or <see cref="Timeout.InfiniteTimeSpan"/> to wait indefinitely.</param>
+    /// <param name="cancellationToken">A token that cancels the wait, but not the job.</param>
     /// <returns>
-    /// <see langword="true"/> if the job completed or was aborted before the timeout elapsed; otherwise, <see langword="false"/>.
+    /// <see langword="true"/> if the job was completed or aborted; <see langword="false"/> if the timeout elapsed.
     /// </returns>
-    /// <exception cref="InvalidOperationException">The job has no synchronization primitive (it has been returned to the pool).</exception>
+    /// <exception cref="InvalidOperationException">The job was returned to the pool.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="timeout"/> is negative other than -1 ms, or exceeds <see cref="int.MaxValue"/> milliseconds.</exception>
     public bool Wait(TimeSpan timeout, CancellationToken cancellationToken = default)
@@ -78,9 +73,9 @@ public record class ReusableBlockingJob : ReusableJob
     }
 
     /// <summary>
-    /// Returns an identity-based hash code.
+    /// Gets a hash code that identifies this instance and does not change.
     /// </summary>
-    /// <returns>The hash code of the base job.</returns>
+    /// <returns>The hash code.</returns>
     public override int GetHashCode()
         => base.GetHashCode();
 

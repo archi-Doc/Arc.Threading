@@ -7,17 +7,17 @@ using System.Threading;
 namespace Arc.Threading;
 
 /// <summary>
-/// Provides methods to estimate the memory size of structs and classes.
+/// Measures the size of value types and the memory allocated by object construction. Intended for diagnostics and tests.
 /// </summary>
 public static class EstimateSize
 {
     private static object? sink; // Prevents the JIT from eliminating the allocations (escape analysis).
 
     /// <summary>
-    /// Returns the size of the managed representation of a type, in bytes.
+    /// Gets the size of a value of the specified type, in bytes.
     /// </summary>
-    /// <typeparam name="TStruct">The type to measure, including ref structs.</typeparam>
-    /// <returns>The value size for value types, or the reference size for reference types.</returns>
+    /// <typeparam name="TStruct">The type to measure. It can be a ref struct.</typeparam>
+    /// <returns>The size of the value including padding. For a reference type, this is the size of a reference, not of the object.</returns>
     public static int Struct<TStruct>()
         where TStruct : allows ref struct
     {
@@ -25,13 +25,12 @@ public static class EstimateSize
     }
 
     /// <summary>
-    /// Estimates the size in bytes of a class instance by allocating multiple instances and averaging the allocated memory.
+    /// Measures the memory allocated by the parameterless constructor of a class, in bytes.
     /// </summary>
-    /// <typeparam name="TClass">The class type to estimate the size of. Must have a parameterless constructor.</typeparam>
-    /// <returns>The average allocation per constructor call, including objects allocated by the constructor.</returns>
+    /// <typeparam name="TClass">The class to measure.</typeparam>
+    /// <returns>The average number of bytes allocated per instance, including objects that the constructor allocates.</returns>
     /// <remarks>
-    /// Only allocations on the current thread are counted.<br/>
-    /// The constructor runs 1,001 times: one untimed warm-up call excludes one-time costs such as a static constructor.
+    /// The constructor runs 1,001 times, and the first call is not measured. Only allocations on the current thread are counted.
     /// </remarks>
     public static int Class<TClass>()
         where TClass : class, new()
@@ -55,12 +54,14 @@ public static class EstimateSize
     }
 
     /// <summary>
-    /// Estimates the average allocation per factory call on the current thread.
+    /// Measures the memory allocated by a factory delegate, in bytes. Use it for classes without a parameterless constructor.
     /// </summary>
-    /// <param name="factory">A delegate that creates an object instance.</param>
-    /// <returns>The average bytes allocated, including allocations made inside the factory.</returns>
+    /// <param name="factory">A delegate that creates an object, such as <c>() => new MyClass(1)</c>.</param>
+    /// <returns>The average number of bytes allocated per call, including everything that the factory allocates.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="factory"/> is <see langword="null"/>.</exception>
-    /// <remarks>The factory runs 1,001 times: one untimed warm-up call excludes one-time costs such as a static constructor.</remarks>
+    /// <remarks>
+    /// The factory runs 1,001 times, and the first call is not measured. Only allocations on the current thread are counted.
+    /// </remarks>
     public static int Constructor(Func<object> factory)
     {
         ArgumentNullException.ThrowIfNull(factory);

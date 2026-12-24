@@ -7,20 +7,50 @@ using System.Threading.Tasks;
 namespace Arc.Threading;
 
 /// <summary>
-/// Provides a non-reentrant exclusive lock for synchronous and asynchronous callers.
+/// Provides an exclusive lock that can be held across an <c>await</c>, for both synchronous and asynchronous callers.
 /// </summary>
 /// <remarks>
-/// Keep instances private: internal synchronization locks the instance itself.<br/>
-/// Ownership is not tracked by thread or task, so the lock can be held across an await and released on another thread.
-/// Entering again while holding the lock deadlocks.
+/// <para>
+/// The lock is not reentrant: acquiring it again while holding it waits forever.
+/// It does not belong to a thread or task, so any thread can release it. The order in which waiters acquire the lock is not guaranteed.
+/// </para>
+/// <para>
+/// Prefer <see cref="EnterScope"/> and <see cref="EnterScopeAsync"/>, which always acquire the lock and release it on disposal.
+/// With the other methods, call <see cref="Exit"/> exactly once for each result of <see langword="true"/>, and never after <see langword="false"/>.
+/// </para>
+/// <para>
+/// Keep the instance private, because it uses itself as an internal monitor. It does not need to be disposed.
+/// </para>
 /// </remarks>
+/// <example>
+/// <code>
+/// var mutex = new SemaphoreLock();
+/// using (await mutex.EnterScopeAsync())
+/// {
+///     await Task.Delay(10); // The lock is held across the await.
+/// }
+///
+/// if (await mutex.EnterAsync(TimeSpan.FromSeconds(1)))
+/// {// Acquired before the timeout.
+///     try
+///     {
+///         await Task.Delay(10);
+///     }
+///     finally
+///     {
+///         mutex.Exit();
+///     }
+/// }
+/// </code>
+/// </example>
 public class SemaphoreLock : ILockable, IAsyncLockable
 {// object:16, 1+2+4+8+8+8 -> 47
     private const int DefaultSpinCountBeforeWait = 35 * 4;
 
     /// <summary>
-    /// Gets a value indicating whether the lock is currently held by any caller.
+    /// Gets a value indicating whether any caller holds the lock.
     /// </summary>
+    /// <remarks>The value can change at any time. Use <see cref="TryEnter"/> to acquire the lock only if it is free.</remarks>
     public bool IsLocked => Volatile.Read(ref this.entered);
 
     private object SyncObject => this; // lock (this) is a bad practice but...
@@ -40,17 +70,21 @@ public class SemaphoreLock : ILockable, IAsyncLockable
     }
 
     /// <summary>
-    /// Acquires an exclusive lock and creates a <see cref="LockScope"/> for a using statement.
+    /// Blocks until the lock is acquired, and returns a scope that releases it. Use it as <c>using (x.EnterScope())</c>.
     /// </summary>
-    /// <returns>A scope that releases the lock on disposal.</returns>
-    /// <exception cref="ThreadInterruptedException">The thread is interrupted while waiting.</exception>
+    /// <returns>A scope that holds the lock.</returns>
+    /// <exception cref="ThreadInterruptedException">The thread was interrupted while waiting. The lock was not acquired.</exception>
     public LockScope EnterScope()
         => new LockScope(this);
 
     /// <summary>
-    /// Asynchronously acquires an exclusive lock and creates a <see cref="LockScope"/> for a using statement.
+    /// Asynchronously acquires the lock, and returns a scope that releases it. Use it as <c>using (await x.EnterScopeAsync())</c>.
     /// </summary>
-    /// <returns>A task that returns a scope that releases the lock on disposal. Uncontended calls return a cached completed task.</returns>
+    /// <returns>A task that returns a scope that holds the lock.</returns>
+    /// <remarks>
+    /// This method has no timeout or cancellation. Use <see cref="EnterAsync(TimeSpan, CancellationToken)"/> if you need them.
+    /// Do not forget the <c>await</c>: <c>using (x.EnterScopeAsync())</c> compiles, but disposes the task and not the scope.
+    /// </remarks>
     public Task<LockScope> EnterScopeAsync()
     {
         var task = this.EnterAsync();
@@ -63,10 +97,10 @@ public class SemaphoreLock : ILockable, IAsyncLockable
     }
 
     /// <summary>
-    /// Attempts to acquire the exclusive lock without waiting for it to be released.
+    /// Acquires the lock only if it is free, without waiting for it to be released.
     /// </summary>
     /// <returns>
-    /// <see langword="true"/> if the lock was successfully acquired; otherwise, <see langword="false"/>.
+    /// <see langword="true"/> if the lock was acquired, and <see cref="Exit"/> must be called; otherwise, <see langword="false"/>.
     /// </returns>
     public bool TryEnter()
     {
@@ -85,10 +119,10 @@ public class SemaphoreLock : ILockable, IAsyncLockable
     }
 
     /// <summary>
-    /// Blocks the current thread until it can enter the <see cref="SemaphoreLock"/>.
+    /// Blocks until the lock is acquired. Call <see cref="Exit"/> to release it.
     /// </summary>
-    /// <returns>Always <see langword="true"/>; the method returns only after the lock is acquired.</returns>
-    /// <exception cref="ThreadInterruptedException">The thread is interrupted while waiting. The lock is not acquired.</exception>
+    /// <returns>Always <see langword="true"/>.</returns>
+    /// <exception cref="ThreadInterruptedException">The thread was interrupted while waiting. The lock was not acquired.</exception>
     public bool Enter()
     {
         var lockTaken = false;
@@ -187,9 +221,9 @@ public class SemaphoreLock : ILockable, IAsyncLockable
     }
 
     /// <summary>
-    /// Asynchronously waits to enter the <see cref="SemaphoreLock"/>.
+    /// Asynchronously waits until the lock is acquired. Call <see cref="Exit"/> to release it.
     /// </summary>
-    /// <returns>A task that returns <see langword="true"/> once the lock is acquired. It never returns <see langword="false"/>.</returns>
+    /// <returns>A task that always returns <see langword="true"/>.</returns>
     public Task<bool> EnterAsync()
     {
         lock (this.SyncObject)
@@ -207,63 +241,59 @@ public class SemaphoreLock : ILockable, IAsyncLockable
     }
 
     /// <summary>
-    /// Asynchronously waits to acquire the lock within the specified timeout.
+    /// Asynchronously waits up to the specified time to acquire the lock.
     /// </summary>
-    /// <param name="millisecondsTimeout">The duration in milliseconds to wait: -1 for infinite wait, 0 for no wait.</param>
+    /// <param name="millisecondsTimeout">The maximum number of milliseconds to wait, -1 to wait indefinitely, or 0 to try once without waiting.</param>
     /// <returns>
-    /// A task that returns <see langword="true"/> if the lock was acquired; otherwise, <see langword="false"/> if the timeout elapsed.
+    /// A task that returns <see langword="true"/> if the lock was acquired, and <see cref="Exit"/> must be called; <see langword="false"/> if the timeout elapsed.
     /// </returns>
-    /// <exception cref="ArgumentOutOfRangeException">The timeout is less than -1.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="millisecondsTimeout"/> is less than -1.</exception>
     public Task<bool> EnterAsync(int millisecondsTimeout)
         => this.EnterAsync(TimeSpan.FromMilliseconds(millisecondsTimeout), default);
 
     /// <summary>
-    /// Asynchronously waits to acquire the lock within the specified timeout.
+    /// Asynchronously waits up to the specified time to acquire the lock.
     /// </summary>
     /// <param name="timeout">
-    /// The maximum time to wait for the lock.<br/>
-    /// <see cref="TimeSpan.Zero"/>: The method returns immediately.<br/>
-    /// <see cref="Timeout.InfiniteTimeSpan"/>: The method waits indefinitely until the lock is acquired.
+    /// The maximum time to wait, <see cref="Timeout.InfiniteTimeSpan"/> to wait indefinitely, or <see cref="TimeSpan.Zero"/> to try once without waiting.
     /// </param>
     /// <returns>
-    /// A task that returns <see langword="true"/> if the lock was acquired; otherwise, <see langword="false"/> if the timeout elapsed.
+    /// A task that returns <see langword="true"/> if the lock was acquired, and <see cref="Exit"/> must be called; <see langword="false"/> if the timeout elapsed.
     /// </returns>
-    /// <exception cref="ArgumentOutOfRangeException">The timeout is negative other than -1 ms, or exceeds 4,294,967,294 milliseconds.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="timeout"/> is negative other than -1 ms, or exceeds 4,294,967,294 milliseconds.</exception>
     public Task<bool> EnterAsync(TimeSpan timeout)
         => this.EnterAsync(timeout, default);
 
     /// <summary>
-    /// Asynchronously waits to enter the <see cref="SemaphoreLock"/> with a specified cancellation token.
+    /// Asynchronously waits until the lock is acquired or the wait is canceled.
     /// </summary>
-    /// <param name="cancellationToken">A token to observe while waiting for the lock to be acquired.</param>
+    /// <param name="cancellationToken">A token that ends the wait.</param>
     /// <returns>
-    /// A task that returns <see langword="true"/> if the lock was acquired; otherwise, <see langword="false"/> if the operation was canceled.
+    /// A task that returns <see langword="true"/> if the lock was acquired, and <see cref="Exit"/> must be called; <see langword="false"/> if the wait was canceled.
     /// </returns>
     /// <remarks>
-    /// Cancellation completes the task with <see langword="false"/> instead of throwing.
-    /// If <paramref name="cancellationToken"/> is already canceled, the method returns <see langword="false"/> without trying to acquire the lock.<br/>
-    /// Continuations never run inside <see cref="CancellationTokenSource.Cancel()"/> or <see cref="Exit"/>.
+    /// Cancellation does not throw, so always check the result.
+    /// If <paramref name="cancellationToken"/> is already canceled, the result is <see langword="false"/> even if the lock is free.
     /// </remarks>
     public Task<bool> EnterAsync(CancellationToken cancellationToken)
         => this.EnterAsync(Timeout.InfiniteTimeSpan, cancellationToken);
 
     /// <summary>
-    /// Asynchronously waits to enter the <see cref="SemaphoreLock"/> with a specified timeout and cancellation token.
+    /// Asynchronously waits until the lock is acquired, the specified time elapses, or the wait is canceled.
     /// </summary>
     /// <param name="timeout">
-    /// The maximum time to wait for the lock.<br/>
-    /// <see cref="TimeSpan.Zero"/>: The method returns immediately.<br/>
-    /// <see cref="Timeout.InfiniteTimeSpan"/>: The method waits indefinitely until the lock is acquired.
+    /// The maximum time to wait, <see cref="Timeout.InfiniteTimeSpan"/> to wait indefinitely, or <see cref="TimeSpan.Zero"/> to try once without waiting.
     /// </param>
-    /// <param name="cancellationToken">A token to observe while waiting for the lock to be acquired.</param>
+    /// <param name="cancellationToken">A token that ends the wait.</param>
     /// <returns>
-    /// A task that returns <see langword="true"/> if the lock was acquired; otherwise, <see langword="false"/> if the timeout elapsed or the operation was canceled.
+    /// A task that returns <see langword="true"/> if the lock was acquired, and <see cref="Exit"/> must be called;
+    /// <see langword="false"/> if the timeout elapsed or the wait was canceled.
     /// </returns>
-    /// <exception cref="ArgumentOutOfRangeException">The timeout is negative other than -1 ms, or exceeds 4,294,967,294 milliseconds.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="timeout"/> is negative other than -1 ms, or exceeds 4,294,967,294 milliseconds.</exception>
     /// <remarks>
-    /// Timeout and cancellation complete the task with <see langword="false"/> instead of throwing.
-    /// If <paramref name="cancellationToken"/> is already canceled, the method returns <see langword="false"/> without trying to acquire the lock.<br/>
-    /// Continuations never run inside <see cref="CancellationTokenSource.Cancel()"/> or <see cref="Exit"/>.
+    /// Timeout and cancellation do not throw, so always check the result.
+    /// If <paramref name="cancellationToken"/> is already canceled, the result is <see langword="false"/> even if the lock is free.
+    /// If the lock is acquired at the same moment as a cancellation, the result is <see langword="true"/> and the caller holds the lock.
     /// </remarks>
     public Task<bool> EnterAsync(TimeSpan timeout, CancellationToken cancellationToken)
     {
@@ -309,11 +339,11 @@ public class SemaphoreLock : ILockable, IAsyncLockable
     }
 
     /// <summary>
-    /// Releases the exclusive lock. The caller must hold the lock.
+    /// Releases the lock. Call it exactly once for each successful acquisition, normally in a <c>finally</c> block.
     /// </summary>
     /// <remarks>
-    /// Ownership is not checked: the lock is released regardless of which thread or task acquired it.<br/>
-    /// An interruption of the calling thread does not prevent the release; it is delivered at the thread's next blocking call.
+    /// Ownership is not checked, so an extra call can release a lock that another caller holds.
+    /// Asynchronous waiters never continue inside this call. An interruption of the calling thread does not prevent the release.
     /// </remarks>
     /// <exception cref="SynchronizationLockException">The lock is not held.</exception>
     public void Exit()

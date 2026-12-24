@@ -5,20 +5,21 @@ using System;
 namespace Arc.Threading;
 
 /// <summary>
-/// Defines options that control the behavior of reusable job instances.<br/>
-/// This enumeration supports bitwise combination of its member values.
+/// Specifies how a rented job is handled when it finishes. Passed to <see cref="ReusableJobWorker{TJob}.Rent(ReusableJobOptions)"/>.
 /// </summary>
 [Flags]
 public enum ReusableJobOptions : byte
 {
     /// <summary>
-    /// No options are set.
+    /// The caller waits for the job if needed, and then returns it with <see cref="ReusableJobWorker{TJob}.Return(TJob)"/>.
     /// </summary>
     None = 0,
 
     /// <summary>
-    /// Automatically returns a completed or aborted job to the pool. Do not await or access it after submission.<br/>
-    /// A pooled <see cref="ReusableTaskJob"/> rented with this option has no completion source, so its wait members throw <see cref="InvalidOperationException"/>.
+    /// The worker returns the job to the pool as soon as it finishes. Use it for fire-and-forget jobs.
     /// </summary>
+    /// <remarks>
+    /// After <see cref="ReusableJobWorker{TJob}.Add(TJob)"/>, do not wait for, access, or return the job, because it may already be in use again.
+    /// </remarks>
     ReturnToPoolOnCompletion = 1 << 1,
 }

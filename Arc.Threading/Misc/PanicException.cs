@@ -5,7 +5,7 @@ using System;
 namespace Arc.Threading;
 
 /// <summary>
-/// Represents an application-defined fatal error. Throwing this exception does not terminate the process by itself.
+/// Represents a fatal error defined by the application. This library never throws it, and throwing it does not terminate the process by itself.
 /// </summary>
 public class PanicException : Exception
 {
@@ -18,7 +18,7 @@ public class PanicException : Exception
     }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="PanicException"/> class.
+    /// Initializes a new instance of the <see cref="PanicException"/> class with a message.
     /// </summary>
     /// <param name="message">The message that describes the error.</param>
     public PanicException(string message)
@@ -27,10 +27,10 @@ public class PanicException : Exception
     }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="PanicException"/> class.
+    /// Initializes a new instance of the <see cref="PanicException"/> class with a message and the exception that caused it.
     /// </summary>
     /// <param name="message">The message that describes the error.</param>
-    /// <param name="innerException">The exception that is the cause of this exception.</param>
+    /// <param name="innerException">The exception that caused this exception.</param>
     public PanicException(string message, Exception innerException)
         : base(message, innerException)
     {

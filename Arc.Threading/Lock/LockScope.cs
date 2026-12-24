@@ -5,19 +5,18 @@ using System;
 namespace Arc.Threading;
 
 /// <summary>
-/// Holds an exclusive lock until the scope is disposed.
+/// Holds a lock and releases it on disposal. Returned by <c>EnterScope()</c> and <c>EnterScopeAsync()</c>, and normally used in a <c>using</c> statement.
 /// </summary>
-/// <remarks>Do not copy an acquired scope; each copy has its own ownership flag.</remarks>
+/// <remarks>Do not copy a scope. Each copy would release the lock again.</remarks>
 public struct LockScope : IDisposable
 {
     private readonly ILockable lockable;
     private bool locked;
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="LockScope"/> struct, and acquires the exclusive lock with <see cref="ILockable.Enter"/>.<br/>
-    /// <see cref="IsLocked"/> reports whether the lock was acquired.
+    /// Initializes a new instance of the <see cref="LockScope"/> struct and acquires the lock, blocking until it is available.
     /// </summary>
-    /// <param name="lockable">The object to lock.</param>
+    /// <param name="lockable">The lock to acquire.</param>
     /// <exception cref="ArgumentNullException"><paramref name="lockable"/> is <see langword="null"/>.</exception>
     public LockScope(ILockable lockable)
     {
@@ -33,17 +32,17 @@ public struct LockScope : IDisposable
     }
 
     /// <summary>
-    /// Gets the object associated with this lock scope.
+    /// Gets the lock that this scope releases.
     /// </summary>
     public ILockable Lockable => this.lockable;
 
     /// <summary>
-    /// Gets a value indicating whether this scope currently holds the exclusive lock.
+    /// Gets a value indicating whether this scope holds the lock. It is <see langword="false"/> after disposal.
     /// </summary>
     public bool IsLocked => this.locked;
 
     /// <summary>
-    /// Releases the exclusive lock if held. Repeated disposal of this instance has no effect.
+    /// Releases the lock if this scope holds it. Repeated calls on the same instance have no effect.
     /// </summary>
     public void Dispose()
     {

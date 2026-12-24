@@ -3,42 +3,41 @@
 namespace Arc.Threading;
 
 /// <summary>
-/// Represents the lifecycle state of a reusable job handled by <see cref="ReusableJobWorker{TJob}"/>.
+/// Specifies the state of a <see cref="ReusableJob"/>.
 /// </summary>
 /// <remarks>
-/// Typical progression is <see cref="Initial"/> → <see cref="Pending"/> → <see cref="Running"/> → <see cref="Completed"/>.<br/>
-/// A pending or running job becomes <see cref="Aborted"/> instead of <see cref="Completed"/> when it is not processed or fails.
-/// A completed or aborted job becomes <see cref="Pooled"/> when it is returned.
+/// A job normally goes through <see cref="Initial"/>, <see cref="Pending"/>, <see cref="Running"/>, <see cref="Completed"/>, and <see cref="Pooled"/>.
+/// It becomes <see cref="Aborted"/> instead of <see cref="Completed"/> if it fails or is never processed.
 /// </remarks>
 public enum ReusableJobState : byte
 {
     /// <summary>
-    /// The job has been created or rented, but not yet queued.
+    /// The job was created or rented, and can be changed and added to a worker.
     /// </summary>
     Initial,
 
     /// <summary>
-    /// Waiting state. The job is queued and waiting to be processed.
+    /// The job is in the queue of a worker.
     /// </summary>
     Pending,
 
     /// <summary>
-    /// Processing state. The job is currently being executed.
+    /// The job is being processed.
     /// </summary>
     Running,
 
     /// <summary>
-    /// Completed state. The job has finished execution.
+    /// The job was processed without an exception.
     /// </summary>
     Completed,
 
     /// <summary>
-    /// Processing was skipped because the worker stopped, processing threw an exception, or the completion callback threw an exception.
+    /// The job failed with an exception, or was not processed because the worker stopped.
     /// </summary>
     Aborted,
 
     /// <summary>
-    /// Pooled state. The job instance has been returned to the reusable pool and is available for future scheduling.
+    /// The job was returned to the pool and must not be used.
     /// </summary>
     Pooled,
 }
