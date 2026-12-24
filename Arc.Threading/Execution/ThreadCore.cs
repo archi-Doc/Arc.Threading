@@ -6,16 +6,37 @@ using System.Threading;
 namespace Arc.Threading;
 
 /// <summary>
-/// Represents an <see cref="ExecutionCore"/> implementation backed by a dedicated <see cref="System.Threading.Thread"/>.
+/// Runs a synchronous delegate on a dedicated thread, as a node of an execution tree. Use it for blocking work.
 /// </summary>
 /// <remarks>
-/// This type starts at most once. When started, it executes the provided delegate and, unless <see cref="ExecutionCoreOptions.NoDisposeOnCompletion"/> is set,
-/// disposes itself when the delegate exits.<br/>
-/// The thread is a foreground thread and keeps the process alive until the delegate returns. To make it a background thread,
-/// create the core with <see cref="ExecutionCoreOptions.DelayedStart"/>, set <see cref="System.Threading.Thread.IsBackground"/> on <see cref="Thread"/>, then send <see cref="ExecutionSignal.Start"/>.<br/>
-/// An <see cref="OperationCanceledException"/> that escapes the delegate after termination was requested is treated as a normal exit;
-/// any other exception is unhandled and terminates the process.
+/// <para>
+/// The thread starts in the constructor unless <see cref="ExecutionCoreOptions.DelayedStart"/> is set.
+/// It is a foreground thread, so it keeps the process alive until the delegate returns.
+/// To change thread settings such as <see cref="System.Threading.Thread.IsBackground"/> or <see cref="System.Threading.Thread.Name"/> before the start,
+/// create the core with <see cref="ExecutionCoreOptions.DelayedStart"/>, set them on <see cref="Thread"/>, and send <see cref="ExecutionSignal.Start"/>.
+/// </para>
+/// <para>
+/// The delegate must return when termination is requested. An <see cref="OperationCanceledException"/> that escapes after the request is a normal exit.
+/// Any other exception is unhandled and terminates the process.
+/// </para>
+/// <para>
+/// The core disposes itself when the delegate exits, unless <see cref="ExecutionCoreOptions.NoDisposeOnCompletion"/> is set.
+/// </para>
 /// </remarks>
+/// <example>
+/// <code>
+/// var reader = new ThreadCore(root, core =>
+/// {
+///     while (core.CanContinue)
+///     {
+///         Thread.Sleep(100); // Blocking work.
+///     }
+/// });
+///
+/// reader.RequestTermination();
+/// await reader.WaitForTerminationAsync();
+/// </code>
+/// </example>
 public class ThreadCore : ExecutionCore
 {
     private const int StateCreated = 0;
@@ -27,8 +48,7 @@ public class ThreadCore : ExecutionCore
     private bool keepAbandonedCore; // Set while this constructor starts a derived instance, whose constructor has not run yet.
 
     /// <summary>
-    /// Gets a value indicating whether the underlying thread has completed,<br/>
-    /// or whether this execution was canceled before the thread was started.
+    /// Gets a value indicating whether the thread has exited, or will never run because this core was canceled before it started.
     /// </summary>
     public override bool IsTerminated
     {
@@ -43,31 +63,37 @@ public class ThreadCore : ExecutionCore
     }
 
     /// <summary>
-    /// Gets the dedicated thread instance used to run this core.
+    /// Gets the thread that runs the delegate.
     /// </summary>
     /// <remarks>
-    /// Do not start this thread directly; send <see cref="ExecutionSignal.Start"/>.
-    /// Properties such as <see cref="System.Threading.Thread.IsBackground"/> can be set before the start when using <see cref="ExecutionCoreOptions.DelayedStart"/>.
+    /// Do not start this thread yourself; send <see cref="ExecutionSignal.Start"/>.
+    /// With <see cref="ExecutionCoreOptions.DelayedStart"/>, thread settings can be changed before the start.
     /// </remarks>
     public Thread Thread { get; }
 
     /// <summary>
-    /// Gets the behavior flags controlling this thread core.
+    /// Gets the options passed to the constructor.
     /// </summary>
     public ExecutionCoreOptions Options { get; }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="ThreadCore"/> class.
+    /// Initializes a new instance of the <see cref="ThreadCore"/> class and starts it unless <see cref="ExecutionCoreOptions.DelayedStart"/> is set.
     /// </summary>
-    /// <param name="parent">The parent execution group that owns this core.</param>
-    /// <param name="method">The delegate executed on the dedicated thread.</param>
-    /// <param name="options">Behavior flags controlling startup and completion semantics.</param>
+    /// <param name="parent">The parent group. Pass an <see cref="ExecutionRoot"/> for top-level work.</param>
+    /// <param name="method">The delegate to run on the thread. It receives this core. Do not pass an <c>async</c> lambda; use <see cref="TaskCore"/> for asynchronous work.</param>
+    /// <param name="options">Specifies when the core starts and whether it disposes itself.</param>
     /// <exception cref="ArgumentNullException"><paramref name="parent"/> or <paramref name="method"/> is <see langword="null"/>.</exception>
     /// <exception cref="ObjectDisposedException"><paramref name="parent"/> has been disposed.</exception>
     /// <remarks>
-    /// If <paramref name="parent"/> is already terminated, the thread is never started.
-    /// Unless <see cref="ExecutionCoreOptions.DelayedStart"/> or <see cref="ExecutionCoreOptions.NoDisposeOnCompletion"/> is set,
-    /// an instance of exactly <see cref="ThreadCore"/> is then disposed before the constructor returns; an instance of a derived type is not.
+    /// <para>
+    /// If <paramref name="parent"/> is terminated, the delegate never runs.
+    /// With the default options, an instance of exactly <see cref="ThreadCore"/> is then disposed before the constructor returns.
+    /// An instance of a derived type is not, so its owner must dispose it.
+    /// </para>
+    /// <para>
+    /// In a derived type, the delegate may start before the derived constructor body runs.
+    /// If it uses fields set there, specify <see cref="ExecutionCoreOptions.DelayedStart"/> and send <see cref="ExecutionSignal.Start"/> at the end of the derived constructor.
+    /// </para>
     /// </remarks>
     public ThreadCore(ExecutionGroup parent, Action<ThreadCore> method, ExecutionCoreOptions options = default)
         : base(ValidateArguments(parent, method))
@@ -111,13 +137,13 @@ public class ThreadCore : ExecutionCore
     }
 
     /// <summary>
-    /// Starts this thread once for <see cref="ExecutionSignal.Start"/>; other signals are ignored.
+    /// Starts the thread when <see cref="ExecutionSignal.Start"/> is received for the first time. Other signals are ignored.
     /// </summary>
-    /// <param name="signal">The received execution signal.</param>
+    /// <param name="signal">The received signal.</param>
     /// <remarks>
-    /// The signal is ignored after disposal.<br/>
-    /// If this core was canceled before it started, the thread is abandoned and, unless <see cref="ExecutionCoreOptions.NoDisposeOnCompletion"/> is set, this core is disposed.
-    /// A start sent by the constructor does not dispose an instance of a derived type.
+    /// If this core was canceled before it started, the delegate never runs.
+    /// The core is then disposed unless <see cref="ExecutionCoreOptions.NoDisposeOnCompletion"/> is set, or unless this is the automatic start of a derived instance in the constructor.
+    /// The signal is ignored after disposal.
     /// </remarks>
     /// <exception cref="ThreadStateException">The thread was started directly instead of through this signal.</exception>
     public override void OnSignalReceived(ExecutionSignal signal)

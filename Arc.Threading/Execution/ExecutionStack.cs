@@ -7,14 +7,29 @@ using System.Diagnostics;
 namespace Arc.Threading;
 
 /// <summary>
-/// Represents a collection of <see cref="ExecutionCore"/> instances managed as an execution stack.
+/// Tracks executions of one root in the order they were pushed, separately from the parent-child tree.
 /// </summary>
 /// <remarks>
-/// A stack tracks executions separately from their parent-child tree. An execution belongs to at most one stack.
-/// Executions are kept in the order they were pushed and are removed when they are disposed.<br/>
-/// Mutations and element lookups use <c>Root.SyncObject</c>.
-/// Counts are advisory during concurrent changes.
+/// <para>
+/// Use it for nested operations when you need the most recent one, for example to cancel the current command.
+/// There is no pop method: an execution leaves the stack when it, or a group that contains it, is disposed.
+/// </para>
+/// <para>
+/// An execution is on at most one stack. The stack does not affect termination, waiting, or signals. Members can be called from any thread.
+/// </para>
 /// </remarks>
+/// <example>
+/// <code>
+/// var stack = new ExecutionStack(root);
+/// using (var operation = stack.PushNew(root))
+/// {
+///     stack.LastCore?.RequestTermination(); // Cancels the most recent operation. Often called from another thread.
+///     Console.WriteLine(operation.CanContinue); // False
+/// }
+///
+/// Console.WriteLine(stack.IsEmpty); // True
+/// </code>
+/// </example>
 public class ExecutionStack
 {
     #region FieldAndProperty
@@ -22,26 +37,23 @@ public class ExecutionStack
     private readonly List<ExecutionCore> list = new(); // Root.SyncObject
 
     /// <summary>
-    /// Gets the owning <see cref="ExecutionRoot"/> for this stack.
+    /// Gets the root whose executions this stack can track.
     /// </summary>
     public ExecutionRoot Root { get; }
 
     /// <summary>
-    /// Gets the number of executions currently contained in the stack.
+    /// Gets the number of executions on the stack. The value may be out of date if other threads change the stack.
     /// </summary>
     public int Count => this.list.Count;
 
     /// <summary>
-    /// Gets a value indicating whether the stack contains no executions.
+    /// Gets a value indicating whether the stack is empty. The value may be out of date if other threads change the stack.
     /// </summary>
     public bool IsEmpty => this.list.Count == 0;
 
     /// <summary>
-    /// Gets the first (oldest) execution in the stack.
+    /// Gets the oldest execution on the stack, or <see langword="null"/> if the stack is empty.
     /// </summary>
-    /// <value>
-    /// The first <see cref="ExecutionCore"/> when available; otherwise, <see langword="null"/>.
-    /// </value>
     public ExecutionCore? FirstCore
     {
         get
@@ -54,11 +66,8 @@ public class ExecutionStack
     }
 
     /// <summary>
-    /// Gets the last (most recently pushed) execution in the stack.
+    /// Gets the most recently pushed execution on the stack, or <see langword="null"/> if the stack is empty.
     /// </summary>
-    /// <value>
-    /// The last <see cref="ExecutionCore"/> when available; otherwise, <see langword="null"/>.
-    /// </value>
     public ExecutionCore? LastCore
     {
         get
@@ -75,7 +84,7 @@ public class ExecutionStack
     /// <summary>
     /// Initializes a new instance of the <see cref="ExecutionStack"/> class.
     /// </summary>
-    /// <param name="root">The owning execution root.</param>
+    /// <param name="root">The root whose executions this stack tracks.</param>
     /// <exception cref="System.ArgumentNullException"><paramref name="root"/> is <see langword="null"/>.</exception>
     public ExecutionStack(ExecutionRoot root)
     {
@@ -84,19 +93,15 @@ public class ExecutionStack
     }
 
     /// <summary>
-    /// Creates and pushes a new <see cref="TaskCompletionGroup"/> onto the stack.
+    /// Creates a non-independent <see cref="TaskCompletionGroup"/> under a parent and pushes it onto this stack.
     /// </summary>
-    /// <param name="parent">
-    /// The owning group. Parent disposal cancels and detaches this group, without completing its completion task.
-    /// </param>
+    /// <param name="parent">The parent group. It must belong to the same root as this stack.</param>
     /// <param name="signalHandler">
-    /// An optional handler for signals sent to the new group. It replaces the default forwarding of signals to the group's children.
+    /// An optional handler for signals sent to the new group. It replaces the forwarding of signals to the group's children.
     /// </param>
-    /// <returns>The new non-independent group, attached to <paramref name="parent"/> and pushed onto this stack.</returns>
+    /// <returns>The new group. Dispose it to remove it from the stack and from its parent.</returns>
     /// <exception cref="System.ArgumentNullException"><paramref name="parent"/> is <see langword="null"/>.</exception>
-    /// <exception cref="System.InvalidOperationException">
-    /// Thrown when <paramref name="parent"/> belongs to a different <see cref="ExecutionRoot"/>.
-    /// </exception>
+    /// <exception cref="System.InvalidOperationException"><paramref name="parent"/> belongs to a different root.</exception>
     /// <exception cref="System.ObjectDisposedException"><paramref name="parent"/> has been disposed.</exception>
     /// <remarks>If <paramref name="parent"/> is terminated, the new group is terminated immediately.</remarks>
     public TaskCompletionGroup PushNew(ExecutionGroup parent, ExecutionSignalHandler? signalHandler = default)
@@ -111,17 +116,15 @@ public class ExecutionStack
     }
 
     /// <summary>
-    /// Attempts to push an existing execution onto this stack.
+    /// Pushes an existing execution onto this stack.
     /// </summary>
-    /// <param name="core">The execution to push.</param>
+    /// <param name="core">The execution to push. It must belong to the same root as this stack.</param>
     /// <returns>
-    /// <see langword="true"/> when the execution is now associated with this stack;
-    /// otherwise, <see langword="false"/> when it is already associated with another stack or has been disposed.
+    /// <see langword="true"/> if the execution is on this stack now; <see langword="false"/> if it is on another stack or has been disposed.
     /// </returns>
     /// <exception cref="System.ArgumentNullException"><paramref name="core"/> is <see langword="null"/>.</exception>
-    /// <exception cref="System.InvalidOperationException">
-    /// Thrown when <paramref name="core"/> belongs to a different <see cref="ExecutionRoot"/>.
-    /// </exception>
+    /// <exception cref="System.InvalidOperationException"><paramref name="core"/> belongs to a different root.</exception>
+    /// <remarks>An execution that is already on this stack keeps its position.</remarks>
     public bool TryPush(ExecutionCore core)
     {
         ArgumentNullException.ThrowIfNull(core);
@@ -149,10 +152,10 @@ public class ExecutionStack
     }
 
     /// <summary>
-    /// Finds the first execution with the specified identifier.
+    /// Finds an execution on this stack by its identifier.
     /// </summary>
-    /// <param name="id">The execution identifier.</param>
-    /// <returns>The matching execution; otherwise, <see langword="null"/>.</returns>
+    /// <param name="id">The <see cref="ExecutionCore.Id"/> to find.</param>
+    /// <returns>The oldest matching execution, or <see langword="null"/> if there is none.</returns>
     public ExecutionCore? Find(int id)
     {
         using (this.Root.SyncObject.EnterScope())

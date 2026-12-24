@@ -6,22 +6,21 @@ using System.Threading;
 namespace Arc.Threading;
 
 /// <summary>
-/// Provides an ambient execution id (<see cref="long"/>) that is local to a given asynchronous control flow.
+/// Provides a number that identifies the current asynchronous flow, for example to correlate log entries.
 /// </summary>
+/// <remarks>This value is not related to <see cref="ExecutionCore.Id"/>.</remarks>
 public static class ExecutionId
 {
     private static readonly AsyncLocal<long> AsyncLocalInstance = new();
     private static long currentId;
 
     /// <summary>
-    /// Gets the execution id of the current asynchronous control flow.<br/>
-    /// A new id is assigned on the first call, and the same id is returned within the flow.
+    /// Gets the identifier of the current asynchronous flow, and assigns a new one on the first call.
     /// </summary>
-    /// <returns>A nonzero id. Newly assigned ids are sequential and unique within the process lifetime.</returns>
+    /// <returns>A nonzero identifier that is unique within the process.</returns>
     /// <remarks>
-    /// The id is shared with control flows that were forked after it was assigned (for example, tasks started later).<br/>
-    /// An id first assigned in a child flow (for example, inside an awaited async method) does not flow back to the caller;
-    /// call this method at the start of the logical operation so that nested calls share the id.
+    /// Tasks and methods started after the first call share the identifier.
+    /// An identifier first assigned inside an <c>async</c> method is not visible to its caller, so call this method at the start of the logical operation.
     /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long Get()

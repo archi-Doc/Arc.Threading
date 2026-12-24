@@ -7,16 +7,40 @@ using System.Threading.Tasks;
 namespace Arc.Threading;
 
 /// <summary>
-/// Provides an asynchronous pulse event that supports one waiter at a time.<br/>
-/// By default, a pulse is retained until it is consumed by one wait operation.
-/// If multiple pulses arrive before a wait, they are coalesced into one.
+/// Wakes one asynchronous waiter. Use it to tell a single processing loop that there is something to do.
 /// </summary>
 /// <remarks>
-/// <see cref="Pulse"/> is thread-safe and never runs the waiter's continuation inline.<br/>
-/// Everything written before a pulse is visible after the wait that consumes it, even if that pulse was coalesced into an earlier one.<br/>
-/// Timeout and cancellation complete the wait with <see langword="false"/> instead of throwing.
-/// A wait with an already canceled token returns <see langword="false"/> without consuming a retained pulse.
+/// <para>
+/// Only one wait can be in progress at a time; a second one throws <see cref="InvalidOperationException"/>. <see cref="Pulse"/> can be called from any thread.
+/// </para>
+/// <para>
+/// By default, a pulse without a waiter is retained and completes the next wait. Several retained pulses count as one,
+/// so after each wait process everything that is available, not one item per pulse.
+/// Everything written before a pulse is visible after the wait that it completes.
+/// </para>
+/// <para>
+/// Timeout and cancellation return <see langword="false"/> and do not throw. This type does not need to be disposed.
+/// </para>
 /// </remarks>
+/// <example>
+/// <code>
+/// var queue = new System.Collections.Concurrent.ConcurrentQueue&lt;int&gt;();
+/// var pulse = new AsyncPulseEvent();
+/// _ = new TaskCore(root, async core =>
+/// {
+///     while (await pulse.WaitAsync(core.CancellationToken))
+///     {
+///         while (queue.TryDequeue(out var item))
+///         {
+///             Console.WriteLine(item);
+///         }
+///     }
+/// });
+///
+/// queue.Enqueue(1); // Write the data first,
+/// pulse.Pulse(); // and then wake the loop.
+/// </code>
+/// </example>
 public sealed class AsyncPulseEvent
 {
     private static readonly TaskCompletionSource<bool> PulsedSentinel;
@@ -34,8 +58,7 @@ public sealed class AsyncPulseEvent
     /// Initializes a new instance of the <see cref="AsyncPulseEvent"/> class.
     /// </summary>
     /// <param name="retainPulseIfNoWaiter">
-    /// <see langword="true"/> to retain a pulse when no waiter exists, so the next <see cref="WaitAsync(CancellationToken)"/> consumes it.
-    /// <see langword="false"/> to drop the pulse when no waiter exists at the time of <see cref="Pulse"/>.
+    /// <see langword="true"/> to keep a pulse that arrives without a waiter for the next wait; <see langword="false"/> to drop it.
     /// </param>
     public AsyncPulseEvent(bool retainPulseIfNoWaiter = true)
     {
@@ -43,8 +66,9 @@ public sealed class AsyncPulseEvent
     }
 
     /// <summary>
-    /// Releases the current waiter, or retains or drops the pulse according to the constructor option.
+    /// Completes the current wait. If there is none, the pulse is retained or dropped as specified in the constructor.
     /// </summary>
+    /// <remarks>Can be called from any thread. It never blocks, and the waiter does not continue inside this call.</remarks>
     public void Pulse()
     {
         while (true)
@@ -87,32 +111,28 @@ public sealed class AsyncPulseEvent
     }
 
     /// <summary>
-    /// Waits asynchronously for a pulse, with optional cancellation.
+    /// Waits for a pulse without a time limit.
     /// </summary>
-    /// <param name="cancellationToken">A token used to observe cancellation while waiting.</param>
+    /// <param name="cancellationToken">A token that ends the wait.</param>
     /// <returns>
-    /// A task that resolves to <see langword="true"/> when a pulse is consumed; otherwise
-    /// <see langword="false"/> if the wait is canceled.
+    /// A task that returns <see langword="true"/> if a pulse was received; <see langword="false"/> if the wait was canceled.
     /// </returns>
-    /// <exception cref="InvalidOperationException">
-    /// Thrown when another wait operation is already in progress. Only one concurrent waiter is supported.
-    /// </exception>
+    /// <exception cref="InvalidOperationException">Another wait is in progress.</exception>
+    /// <remarks>If <paramref name="cancellationToken"/> is already canceled, the result is <see langword="false"/> and a retained pulse is kept.</remarks>
     public Task<bool> WaitAsync(CancellationToken cancellationToken = default)
         => this.WaitAsync(Timeout.InfiniteTimeSpan, cancellationToken);
 
     /// <summary>
-    /// Waits asynchronously for a pulse, with a timeout specified in milliseconds and optional cancellation.
+    /// Waits up to the specified time for a pulse.
     /// </summary>
-    /// <param name="millisecondsTimeout">The number of milliseconds to wait; -1 waits indefinitely and 0 checks for a retained pulse.</param>
-    /// <param name="cancellationToken">A token used to observe cancellation while waiting.</param>
+    /// <param name="millisecondsTimeout">The maximum number of milliseconds to wait, -1 to wait indefinitely, or 0 to only check for a retained pulse.</param>
+    /// <param name="cancellationToken">A token that ends the wait.</param>
     /// <returns>
-    /// A task that resolves to <see langword="true"/> when a pulse is consumed; otherwise
-    /// <see langword="false"/> if the wait is canceled or times out.
+    /// A task that returns <see langword="true"/> if a pulse was received; <see langword="false"/> if the timeout elapsed or the wait was canceled.
     /// </returns>
-    /// <exception cref="InvalidOperationException">
-    /// Thrown when another wait operation is already in progress. Only one concurrent waiter is supported.
-    /// </exception>
-    /// <exception cref="ArgumentOutOfRangeException">The timeout is less than -1.</exception>
+    /// <exception cref="InvalidOperationException">Another wait is in progress.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="millisecondsTimeout"/> is less than -1.</exception>
+    /// <remarks>If <paramref name="cancellationToken"/> is already canceled, the result is <see langword="false"/> and a retained pulse is kept.</remarks>
     public Task<bool> WaitAsync(int millisecondsTimeout, CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(millisecondsTimeout, Timeout.Infinite);
@@ -120,17 +140,16 @@ public sealed class AsyncPulseEvent
     }
 
     /// <summary>
-    /// Waits asynchronously for a pulse, with optional timeout and cancellation.
+    /// Waits up to the specified time for a pulse.
     /// </summary>
-    /// <param name="timeout">The maximum time to wait for a pulse. Use <see cref="Timeout.InfiniteTimeSpan"/> to wait indefinitely, or <see cref="TimeSpan.Zero"/> to only check for a retained pulse.</param>
-    /// <param name="cancellationToken">A token used to observe cancellation while waiting.</param>
+    /// <param name="timeout">The maximum time to wait, <see cref="Timeout.InfiniteTimeSpan"/> to wait indefinitely, or <see cref="TimeSpan.Zero"/> to only check for a retained pulse.</param>
+    /// <param name="cancellationToken">A token that ends the wait.</param>
     /// <returns>
-    /// A task that resolves to <see langword="true"/> when a pulse is consumed; otherwise <see langword="false"/> if the wait is canceled or times out.
+    /// A task that returns <see langword="true"/> if a pulse was received; <see langword="false"/> if the timeout elapsed or the wait was canceled.
     /// </returns>
-    /// <exception cref="InvalidOperationException">
-    /// Thrown when another wait operation is already in progress. Only one concurrent waiter is supported.
-    /// </exception>
-    /// <exception cref="ArgumentOutOfRangeException">The timeout is negative other than -1 ms, or exceeds <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <exception cref="InvalidOperationException">Another wait is in progress.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="timeout"/> is negative other than -1 ms, or exceeds <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <remarks>If <paramref name="cancellationToken"/> is already canceled, the result is <see langword="false"/> and a retained pulse is kept.</remarks>
     public Task<bool> WaitAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         if (timeout < TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)

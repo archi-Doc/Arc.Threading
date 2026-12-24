@@ -5,12 +5,12 @@ using System.Threading;
 namespace Arc.Threading;
 
 /// <summary>
-/// Represents an object that provides a locking mechanism.
+/// Defines an object that exposes the <see cref="Lock"/> guarding its state, so that callers can group several operations under it.
 /// </summary>
 public interface ILockProvider
 {
     /// <summary>
-    /// Gets the <see cref="Lock"/> object used for synchronization.
+    /// Gets the lock that guards this object. Use it with a <c>lock</c> statement or <see cref="Lock.EnterScope"/>.
     /// </summary>
     Lock LockObject { get; }
 }

@@ -8,32 +8,61 @@ using System.Threading.Tasks;
 namespace Arc.Threading;
 
 /// <summary>
-/// Provides a strongly typed <see cref="TaskCore"/> implementation that exposes the current instance
-/// as <typeparamref name="TSelf"/> to the execution delegate.
+/// Represents a <see cref="TaskCore"/> whose delegate receives the derived instance. Derive from this class to give a task its own fields and methods.
 /// </summary>
 /// <typeparam name="TSelf">
-/// The type passed to the execution delegate, normally the deriving type itself. This instance must be a <typeparamref name="TSelf"/>.
+/// The derived class itself, as in <c>class MyCore : TaskCore&lt;MyCore&gt;</c>.
 /// </typeparam>
+/// <remarks>
+/// The public constructor starts the delegate before the derived constructor body runs. If the delegate uses fields that the derived constructor sets,
+/// pass <c>delayStart: true</c> to the protected constructor and send <see cref="ExecutionSignal.Start"/> at the end of the derived constructor.
+/// See <see cref="TaskCore"/> for how the delegate runs and ends.
+/// </remarks>
+/// <example>
+/// <code>
+/// _ = new CounterCore(root, intervalMilliseconds: 100);
+///
+/// sealed class CounterCore : TaskCore&lt;CounterCore&gt;
+/// {
+///     private readonly int intervalMilliseconds;
+///
+///     public CounterCore(ExecutionGroup parent, int intervalMilliseconds)
+///         : base(parent, Process, ExecutionCoreOptions.None, delayStart: true)
+///     {
+///         this.intervalMilliseconds = intervalMilliseconds;
+///         this.SendSignal(ExecutionSignal.Start); // The fields are ready.
+///     }
+///
+///     private static async Task Process(CounterCore core)
+///     {
+///         while (await core.TryDelay(core.intervalMilliseconds))
+///         {
+///             Console.WriteLine("Tick");
+///         }
+///     }
+/// }
+/// </code>
+/// </example>
 public class TaskCore<TSelf> : TaskCore
     where TSelf : TaskCore<TSelf>
 {
     /// <summary>
-    /// Initializes a new instance of the <see cref="TaskCore{TSelf}"/> class.
+    /// Initializes a new instance of the <see cref="TaskCore{TSelf}"/> class and starts it unless <see cref="ExecutionCoreOptions.DelayedStart"/> is set.
     /// </summary>
-    /// <param name="parent">The parent execution group that owns this core.</param>
-    /// <param name="method">
-    /// The asynchronous delegate executed by the underlying long-running task.
-    /// The current instance is passed as <typeparamref name="TSelf"/>.
-    /// </param>
-    /// <param name="options">Behavior flags controlling startup and completion semantics.</param>
+    /// <param name="parent">The parent group.</param>
+    /// <param name="method">The asynchronous delegate to run. It receives this instance.</param>
+    /// <param name="options">Specifies when the core starts and whether it disposes itself.</param>
     /// <exception cref="ArgumentNullException"><paramref name="parent"/> or <paramref name="method"/> is <see langword="null"/>.</exception>
     /// <exception cref="ObjectDisposedException"><paramref name="parent"/> has been disposed.</exception>
-    /// <exception cref="InvalidOperationException">
-    /// The current instance is not assignable to <typeparamref name="TSelf"/>.
-    /// </exception>
+    /// <exception cref="InvalidOperationException">This instance is not a <typeparamref name="TSelf"/>.</exception>
     /// <remarks>
-    /// If <paramref name="parent"/> is already terminated, the delegate never runs and <see cref="TaskCore.Task"/> is an already-completed task.
-    /// The core is terminated but not disposed, because the derived constructor has not run yet; its owner must dispose it.
+    /// <para>
+    /// The delegate may start before the derived constructor body runs. Use the protected constructor if it needs fields set there.
+    /// </para>
+    /// <para>
+    /// If <paramref name="parent"/> is terminated, the delegate never runs and <see cref="TaskCore.Task"/> is already completed.
+    /// This core is then terminated but not disposed, so its owner must dispose it.
+    /// </para>
     /// </remarks>
     public TaskCore(ExecutionGroup parent, Func<TSelf, Task> method, ExecutionCoreOptions options = ExecutionCoreOptions.None)
         : this(parent, method, options, false)
@@ -41,20 +70,18 @@ public class TaskCore<TSelf> : TaskCore
     }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="TaskCore{TSelf}"/> class with optional deferred startup.
+    /// Initializes a new instance of the <see cref="TaskCore{TSelf}"/> class, and optionally leaves the start to the derived constructor.
     /// </summary>
-    /// <param name="parent">The owning group.</param>
-    /// <param name="method">The execution delegate. The current instance is passed as <typeparamref name="TSelf"/>.</param>
-    /// <param name="options">The execution options.</param>
+    /// <param name="parent">The parent group.</param>
+    /// <param name="method">The asynchronous delegate to run. It receives this instance.</param>
+    /// <param name="options">Specifies when the core starts and whether it disposes itself.</param>
     /// <param name="delayStart">
-    /// <see langword="true"/> to skip the automatic start in this constructor. The derived type is then responsible for sending
-    /// <see cref="ExecutionSignal.Start"/>, typically at the end of its constructor.
+    /// <see langword="true"/> to not start here. The derived constructor must then send <see cref="ExecutionSignal.Start"/> after it has set its fields,
+    /// unless <paramref name="options"/> contains <see cref="ExecutionCoreOptions.DelayedStart"/> and the start is left to the owner.
     /// </param>
     /// <exception cref="ArgumentNullException"><paramref name="parent"/> or <paramref name="method"/> is <see langword="null"/>.</exception>
     /// <exception cref="ObjectDisposedException"><paramref name="parent"/> has been disposed.</exception>
-    /// <exception cref="InvalidOperationException">
-    /// The current instance is not assignable to <typeparamref name="TSelf"/>. The instance is disposed before the exception is thrown.
-    /// </exception>
+    /// <exception cref="InvalidOperationException">This instance is not a <typeparamref name="TSelf"/>. It is disposed before the exception is thrown.</exception>
     protected TaskCore(ExecutionGroup parent, Func<TSelf, Task> method, ExecutionCoreOptions options, bool delayStart)
         : base(ValidateArguments(parent, method), options)
     {
@@ -69,13 +96,38 @@ public class TaskCore<TSelf> : TaskCore
 }
 
 /// <summary>
-/// Represents an <see cref="ExecutionCore"/> backed by a dedicated long-running <see cref="System.Threading.Tasks.Task"/>.
+/// Runs an asynchronous delegate on a dedicated long-running task, as a node of an execution tree. Use it for background loops and long operations.
 /// </summary>
 /// <remarks>
-/// The dedicated task waits for the asynchronous delegate; asynchronous continuations may run on other threads.<br/>
-/// An <see cref="OperationCanceledException"/> that escapes the delegate after termination was requested is treated as a normal exit.<br/>
-/// The core disposes itself when the delegate exits unless <see cref="ExecutionCoreOptions.NoDisposeOnCompletion"/> is set.
+/// <para>
+/// The delegate starts in the constructor unless <see cref="ExecutionCoreOptions.DelayedStart"/> is set.
+/// A dedicated background thread is occupied until the delegate exits, and continuations after an <c>await</c> run on the thread pool.
+/// For many short operations, use one <see cref="ReusableJobWorker{TJob}"/> instead of one core per operation.
+/// </para>
+/// <para>
+/// The delegate must exit when termination is requested. An <see cref="OperationCanceledException"/> that escapes after the request is a normal exit.
+/// Any other exception faults <see cref="Task"/> and is not reported anywhere else,
+/// so handle errors inside the delegate or await <see cref="Task"/>.
+/// </para>
+/// <para>
+/// The core disposes itself when the delegate exits, unless <see cref="ExecutionCoreOptions.NoDisposeOnCompletion"/> is set.
+/// You do not need to keep a reference to it. Derive from <see cref="TaskCore{TSelf}"/> to add fields and methods.
+/// </para>
 /// </remarks>
+/// <example>
+/// <code>
+/// var ticker = new TaskCore(root, async core =>
+/// {
+///     while (await core.TryDelay(100)) // false once termination is requested.
+///     {
+///         Console.WriteLine("Working");
+///     }
+/// });
+///
+/// ticker.RequestTermination();
+/// await ticker.WaitForTerminationAsync();
+/// </code>
+/// </example>
 public class TaskCore : ExecutionCore
 {
     private const int StateCreated = 0;
@@ -89,8 +141,7 @@ public class TaskCore : ExecutionCore
     private Delegate? startMethod; // Func<TCore, Task> run by a constructor-created task; cleared once it runs or is abandoned.
 
     /// <summary>
-    /// Gets a value indicating whether the underlying task has completed,
-    /// or whether this core was canceled before the task was started.
+    /// Gets a value indicating whether the delegate has exited, or will never run because this core was canceled before it started.
     /// </summary>
     public override bool IsTerminated
     {
@@ -115,37 +166,40 @@ public class TaskCore : ExecutionCore
     }
 
     /// <summary>
-    /// Gets the task representing execution of the delegate.
+    /// Gets the task that represents the delegate. Await it to observe exceptions thrown by the delegate.
     /// </summary>
     /// <remarks>
-    /// Do not start this task directly; send <see cref="ExecutionSignal.Start"/>.<br/>
-    /// If this core is already terminated when the task is created, this is an already-completed task and the delegate never runs.
-    /// If cancellation later prevents a delayed start, this task remains unstarted.
-    /// Use <see cref="ExecutionCore.WaitForTerminationAsync(TerminationOptions, CancellationToken)"/> to observe termination.<br/>
-    /// The task completes successfully when the delegate exits with an <see cref="OperationCanceledException"/> after termination was requested; other exceptions fault it.
+    /// <para>
+    /// The task completes successfully if the delegate returns, or throws an <see cref="OperationCanceledException"/> after termination was requested. Other exceptions fault it.
+    /// </para>
+    /// <para>
+    /// Do not start this task yourself; send <see cref="ExecutionSignal.Start"/>. If the core is canceled before a delayed start, the task never completes,
+    /// so use <see cref="ExecutionCore.WaitForTerminationAsync(TerminationOptions, CancellationToken)"/> to wait for shutdown.
+    /// If the core was already terminated when the task was created, the task is already completed.
+    /// </para>
     /// </remarks>
     /// <exception cref="InvalidOperationException">
-    /// The task has not been initialized yet, that is, a derived type has not called <see cref="Initialize(System.Threading.Tasks.Task)"/>.
+    /// A derived type has not called <see cref="Initialize(System.Threading.Tasks.Task)"/> yet.
     /// </exception>
     public Task Task => Volatile.Read(ref this.task) ?? throw new InvalidOperationException("The task has not been initialized.");
 
     /// <summary>
-    /// Gets the behavior flags controlling this task core.
+    /// Gets the options passed to the constructor.
     /// </summary>
     public ExecutionCoreOptions Options { get; }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="TaskCore"/> class.
+    /// Initializes a new instance of the <see cref="TaskCore"/> class and starts it unless <see cref="ExecutionCoreOptions.DelayedStart"/> is set.
     /// </summary>
-    /// <param name="parent">The parent execution group that owns this core.</param>
-    /// <param name="method">The asynchronous delegate executed by the underlying long-running task.</param>
-    /// <param name="options">Behavior flags controlling startup and completion semantics.</param>
+    /// <param name="parent">The parent group. Pass an <see cref="ExecutionRoot"/> for top-level work.</param>
+    /// <param name="method">The asynchronous delegate to run. It receives this core.</param>
+    /// <param name="options">Specifies when the core starts and whether it disposes itself.</param>
     /// <exception cref="ArgumentNullException"><paramref name="parent"/> or <paramref name="method"/> is <see langword="null"/>.</exception>
     /// <exception cref="ObjectDisposedException"><paramref name="parent"/> has been disposed.</exception>
     /// <remarks>
-    /// If <paramref name="parent"/> is already terminated, the delegate never runs and <see cref="TaskCore.Task"/> is an already-completed task.
-    /// Unless <see cref="ExecutionCoreOptions.DelayedStart"/> or <see cref="ExecutionCoreOptions.NoDisposeOnCompletion"/> is set,
-    /// an instance of exactly <see cref="TaskCore"/> is then disposed before the constructor returns; an instance of a derived type is not.
+    /// If <paramref name="parent"/> is terminated, the delegate never runs and <see cref="Task"/> is already completed.
+    /// With the default options, an instance of exactly <see cref="TaskCore"/> is then disposed before the constructor returns.
+    /// An instance of a derived type is not, so its owner must dispose it.
     /// </remarks>
     public TaskCore(ExecutionGroup parent, Func<TaskCore, Task> method, ExecutionCoreOptions options = ExecutionCoreOptions.None)
         : base(ValidateArguments(parent, method))
@@ -155,13 +209,16 @@ public class TaskCore : ExecutionCore
     }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="TaskCore"/> class for derived types
-    /// that defer task creation until a later call to <see cref="Initialize(Task)"/>.
+    /// Initializes a new instance of the <see cref="TaskCore"/> class without a task, for derived types that create their own.
     /// </summary>
-    /// <param name="parent">The parent execution group that owns this core.</param>
-    /// <param name="options">Behavior flags controlling startup and completion semantics.</param>
+    /// <param name="parent">The parent group.</param>
+    /// <param name="options">Specifies when the core starts and whether it disposes itself.</param>
     /// <exception cref="ArgumentNullException"><paramref name="parent"/> is <see langword="null"/>.</exception>
     /// <exception cref="ObjectDisposedException"><paramref name="parent"/> has been disposed.</exception>
+    /// <remarks>
+    /// The derived constructor must call <see cref="Initialize(System.Threading.Tasks.Task)"/> with a task created by <see cref="CreateLongRunningTask(TaskCore, Func{System.Threading.Tasks.Task})"/>.
+    /// In most cases, <see cref="TaskCore{TSelf}"/> is simpler.
+    /// </remarks>
     protected TaskCore(ExecutionGroup parent, ExecutionCoreOptions options)
         : base(parent)
     {
@@ -169,13 +226,13 @@ public class TaskCore : ExecutionCore
     }
 
     /// <summary>
-    /// Starts this task once for <see cref="ExecutionSignal.Start"/>; other signals are ignored.
+    /// Starts the task when <see cref="ExecutionSignal.Start"/> is received for the first time. Other signals are ignored.
     /// </summary>
-    /// <param name="signal">The received execution signal.</param>
+    /// <param name="signal">The received signal.</param>
     /// <remarks>
-    /// The signal is ignored after disposal and before the task is initialized.<br/>
-    /// If this core was canceled before it started, the task is abandoned and, unless <see cref="ExecutionCoreOptions.NoDisposeOnCompletion"/> is set, this core is disposed.
-    /// A start sent by a base-type constructor does not dispose an instance of a derived type.
+    /// If this core was canceled before it started, the delegate never runs.
+    /// The core is then disposed unless <see cref="ExecutionCoreOptions.NoDisposeOnCompletion"/> is set, or unless this is the automatic start of a derived instance in a base constructor.
+    /// The signal is ignored after disposal and before the task is initialized.
     /// </remarks>
     /// <exception cref="InvalidOperationException">
     /// The task cannot be started, for example because it was started directly instead of through this signal.
@@ -230,33 +287,30 @@ public class TaskCore : ExecutionCore
     }
 
     /// <summary>
-    /// Assigns the underlying task and starts it unless <see cref="Options"/> contains <see cref="ExecutionCoreOptions.DelayedStart"/>.
+    /// Sets the task of this core, and starts it unless <see cref="Options"/> contains <see cref="ExecutionCoreOptions.DelayedStart"/>.
     /// </summary>
-    /// <param name="task">The unstarted task to manage, such as one created by <see cref="CreateLongRunningTask(TaskCore, Func{Task})"/>. It is started by <see cref="ExecutionSignal.Start"/>.</param>
+    /// <param name="task">An unstarted task, normally created by <see cref="CreateLongRunningTask(TaskCore, Func{System.Threading.Tasks.Task})"/>.</param>
     /// <exception cref="ArgumentNullException"><paramref name="task"/> is <see langword="null"/>.</exception>
-    /// <exception cref="InvalidOperationException">The task has already been initialized.</exception>
+    /// <exception cref="InvalidOperationException">The task has already been set.</exception>
     /// <remarks>
-    /// If this core is already canceled when the start is attempted, the task is abandoned.
-    /// Unless <see cref="ExecutionCoreOptions.NoDisposeOnCompletion"/> is set, an instance of exactly <see cref="TaskCore"/> is then disposed;
-    /// an instance of a derived type is not, so its owner must dispose it.
+    /// Call it once, at the end of the derived constructor. If this core is already canceled, the task is not started, and the owner must dispose the derived instance.
     /// </remarks>
     [MemberNotNull(nameof(task))]
     protected void Initialize(Task task)
         => this.Initialize(task, true);
 
     /// <summary>
-    /// Assigns the underlying task and optionally applies automatic startup.
+    /// Sets the task of this core, and optionally starts it.
     /// </summary>
-    /// <param name="task">The unstarted task to manage. It is started by <see cref="ExecutionSignal.Start"/>.</param>
+    /// <param name="task">An unstarted task, normally created by <see cref="CreateLongRunningTask(TaskCore, Func{System.Threading.Tasks.Task})"/>.</param>
     /// <param name="startAutomatically">
-    /// <see langword="true"/> to send <see cref="ExecutionSignal.Start"/> now unless <see cref="Options"/> contains <see cref="ExecutionCoreOptions.DelayedStart"/>.
+    /// <see langword="true"/> to start the task now unless <see cref="Options"/> contains <see cref="ExecutionCoreOptions.DelayedStart"/>;
+    /// <see langword="false"/> to wait for <see cref="ExecutionSignal.Start"/>.
     /// </param>
     /// <exception cref="ArgumentNullException"><paramref name="task"/> is <see langword="null"/>.</exception>
-    /// <exception cref="InvalidOperationException">The task has already been initialized.</exception>
+    /// <exception cref="InvalidOperationException">The task has already been set.</exception>
     /// <remarks>
-    /// If this core is already canceled when the start is attempted, the task is abandoned.
-    /// Unless <see cref="ExecutionCoreOptions.NoDisposeOnCompletion"/> is set, an instance of exactly <see cref="TaskCore"/> is then disposed;
-    /// an instance of a derived type is not, so its owner must dispose it.
+    /// If this core is already canceled, the task is not started, and the owner must dispose the derived instance.
     /// </remarks>
     [MemberNotNull(nameof(task))]
     protected void Initialize(Task task, bool startAutomatically)
@@ -275,17 +329,14 @@ public class TaskCore : ExecutionCore
     }
 
     /// <summary>
-    /// Creates a long-running task that executes the specified asynchronous delegate synchronously
-    /// on the dedicated long-running task body.
+    /// Creates an unstarted long-running task that runs the delegate and then disposes the core as its options specify.
     /// </summary>
-    /// <param name="core">The execution core that owns the task.</param>
-    /// <param name="method">The asynchronous delegate to execute.</param>
-    /// <returns>A non-started long-running task, or a completed task if <paramref name="core"/> is already terminated.</returns>
+    /// <param name="core">The core that owns the task, normally <see langword="this"/>.</param>
+    /// <param name="method">The asynchronous delegate to run.</param>
+    /// <returns>An unstarted task to pass to <see cref="Initialize(System.Threading.Tasks.Task)"/>, or a completed task if <paramref name="core"/> is already terminated.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="core"/> or <paramref name="method"/> is <see langword="null"/>.</exception>
     /// <remarks>
-    /// Pass the result to <see cref="Initialize(System.Threading.Tasks.Task)"/>.
-    /// When the delegate exits, <paramref name="core"/> is disposed unless its <see cref="Options"/> contains <see cref="ExecutionCoreOptions.NoDisposeOnCompletion"/>.
-    /// An <see cref="OperationCanceledException"/> that escapes the delegate while <paramref name="core"/> is canceled completes the task successfully.
+    /// An <see cref="OperationCanceledException"/> that escapes the delegate after <paramref name="core"/> was canceled completes the task successfully.
     /// </remarks>
     protected Task CreateLongRunningTask(TaskCore core, Func<Task> method)
     {

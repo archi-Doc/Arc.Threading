@@ -7,12 +7,29 @@ using Arc.Collections;
 namespace Arc.Threading;
 
 /// <summary>
-/// Provides a shared pool of <see cref="CancellationTokenSource"/> instances.
+/// Provides a shared pool of <see cref="CancellationTokenSource"/> instances, to avoid an allocation for each short timeout.
 /// </summary>
+/// <remarks>
+/// A rented source is yours alone until you return it. Return it once, after you have finished with its token and its registrations. Members can be called from any thread.
+/// </remarks>
+/// <example>
+/// <code>
+/// var source = CancellationTokenPool.Rent();
+/// try
+/// {
+///     source.CancelAfter(TimeSpan.FromSeconds(1));
+///     await Task.TryDelay(10, source.Token);
+/// }
+/// finally
+/// {
+///     CancellationTokenPool.Return(source);
+/// }
+/// </code>
+/// </example>
 public static class CancellationTokenPool
 {
     /// <summary>
-    /// Defines the maximum number of <see cref="CancellationTokenSource"/> instances retained by the shared pool.
+    /// The maximum number of idle sources kept in the pool.
     /// </summary>
     public const int PoolCapacity = 256;
 
@@ -22,25 +39,22 @@ public static class CancellationTokenPool
     private static readonly ObjectPool<CancellationTokenSource> Pool = new(() => new CancellationTokenSource(), PoolCapacity);
 
     /// <summary>
-    /// Retrieves a <see cref="CancellationTokenSource"/> from the shared object pool.
+    /// Rents a source that is not canceled. It may be new or reused.
     /// </summary>
-    /// <returns>A <see cref="CancellationTokenSource"/> instance from the pool, which may be new or reused.</returns>
-    /// <remarks>The caller owns the source exclusively. When finished, pass it to <see cref="Return"/> once instead of disposing it.</remarks>
+    /// <returns>The source. Pass it to <see cref="Return"/> when you have finished, instead of disposing it.</returns>
     public static CancellationTokenSource Rent()
         => Pool.Rent();
 
     /// <summary>
-    /// Resets a source and returns it to the shared pool, or disposes it if it cannot be pooled.
+    /// Returns a source to the pool, or disposes it if it cannot be reused.
     /// </summary>
-    /// <param name="cancellationTokenSource">The <see cref="CancellationTokenSource"/> instance to reset and return to the pool.</param>
+    /// <param name="cancellationTokenSource">The source to return. Do not use it or its tokens afterwards.</param>
     /// <remarks>
-    /// The source is disposed instead of pooled if it is canceled (it cannot be reset), if it is linked or of a derived type
-    /// (a linked source stays subscribed to its parent tokens), or if the pool is full.<br/>
-    /// Resetting removes any remaining registrations. The caller must own the source exclusively, finish all registrations,
-    /// and stop using its old tokens before returning it. Return each source only once.
+    /// A source that is canceled, linked, or of a derived type is disposed instead of pooled, and so is any source while the pool is full.
+    /// Remaining registrations are removed. Returning the same source twice would give it to two callers.
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="cancellationTokenSource"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ObjectDisposedException">A source whose exact type is <see cref="CancellationTokenSource"/> has already been disposed.</exception>
+    /// <exception cref="ObjectDisposedException">The source has been disposed. Not thrown for linked sources and derived types.</exception>
     public static void Return(CancellationTokenSource cancellationTokenSource)
     {
         ArgumentNullException.ThrowIfNull(cancellationTokenSource);

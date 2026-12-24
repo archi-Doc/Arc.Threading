@@ -11,19 +11,30 @@ using System.Threading;
 namespace Arc.Threading;
 
 /// <summary>
-/// Represents an <see cref="ExecutionCore"/> node that owns and coordinates a mutable collection
-/// of child executions.
+/// Represents a container of executions that are terminated, waited for, and signaled together. It has no thread or task of its own.
 /// </summary>
 /// <remarks>
 /// <para>
-/// A group is a container with no thread or task of its own. Terminating a group cancels the group and its non-independent descendants;
-/// waiting for a group waits for its non-group descendants. By default, signals are forwarded to all children, including independent ones.
+/// Pass the group as the parent when you create an execution, or use <see cref="AddChild(ExecutionCore)"/> to move an existing one into it.
+/// Children can be groups. Terminating the group cancels it and its non-independent descendants,
+/// and waiting for the group waits for its non-group descendants.
 /// </para>
 /// <para>
-/// Child membership is synchronized via <c>Root.SyncObject</c> and exposed through a cached array snapshot for efficient iteration.
-/// The cache is invalidated whenever children are added or removed.
+/// A terminated group cannot be reused: work attached to it is terminated immediately. A disposed group rejects new children with an <see cref="ObjectDisposedException"/>.
+/// A group is not disposed automatically, so dispose it when it is no longer needed.
 /// </para>
 /// </remarks>
+/// <example>
+/// <code>
+/// var group = new ExecutionGroup(root, name: "Downloads");
+/// _ = new TaskCore(group, core => core.TryDelay(Timeout.Infinite));
+/// _ = new TaskCore(group, core => core.TryDelay(Timeout.Infinite));
+///
+/// group.RequestTermination(); // Cancels both tasks.
+/// await group.WaitForTerminationAsync(); // Waits until both have exited.
+/// group.Dispose();
+/// </code>
+/// </example>
 public class ExecutionGroup : ExecutionCore
 {
     #region FieldAndProperty
@@ -32,23 +43,26 @@ public class ExecutionGroup : ExecutionCore
     private ExecutionCore[]? childrenArray; // Root.SyncObject
 
     /// <summary>
-    /// Gets the number of registered child executions. The value is advisory during concurrent changes.
+    /// Gets the number of direct children. The value may be out of date if other threads add or remove children.
     /// </summary>
     public int ChildCount => this.childrenList.Count;
 
     #endregion
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="ExecutionGroup"/> class under the specified parent group.
+    /// Initializes a new instance of the <see cref="ExecutionGroup"/> class and attaches it to a parent group.
     /// </summary>
-    /// <param name="parent">The parent group that owns this group.</param>
+    /// <param name="parent">The parent group. Pass the <see cref="ExecutionRoot"/> for a top-level group.</param>
     /// <param name="isIndependent">
-    /// Whether recursive termination and waiting skip this group by default. Signals are still forwarded.
+    /// <see langword="true"/> to exclude this group from termination requests and waits on its ancestors. Signals are still forwarded to it.
     /// </param>
-    /// <param name="name">An optional display name. If <see langword="null"/>, an empty name is used.</param>
+    /// <param name="name">An optional display name. <see langword="null"/> means an empty name.</param>
     /// <exception cref="ArgumentNullException"><paramref name="parent"/> is <see langword="null"/>.</exception>
     /// <exception cref="ObjectDisposedException"><paramref name="parent"/> has been disposed.</exception>
-    /// <remarks>If <paramref name="parent"/> is terminated, this group is terminated before the constructor returns.</remarks>
+    /// <remarks>
+    /// If <paramref name="parent"/> is terminated, this group is terminated before the constructor returns.
+    /// This constructor always creates a new group; use <see cref="GetOrAddGroup(bool, string)"/> to share a group by name.
+    /// </remarks>
     public ExecutionGroup(ExecutionGroup parent, bool isIndependent = false, string? name = default)
         : base(parent, isIndependent)
     {
@@ -66,15 +80,16 @@ public class ExecutionGroup : ExecutionCore
     }
 
     /// <summary>
-    /// Adds a child execution to this group by assigning its <see cref="ExecutionCore.Parent"/> to the current instance.
+    /// Moves an existing execution into this group. This is the same as setting its <see cref="ExecutionCore.Parent"/>.
     /// </summary>
-    /// <param name="child">The child execution to add. It is moved from its current parent.</param>
+    /// <param name="child">The execution to move. It must belong to the same root.</param>
     /// <exception cref="ArgumentNullException"><paramref name="child"/> is <see langword="null"/>.</exception>
     /// <exception cref="InvalidOperationException">
     /// <paramref name="child"/> belongs to a different root, or is this group or one of its ancestors.
     /// </exception>
     /// <exception cref="ObjectDisposedException">This group or <paramref name="child"/> has been disposed.</exception>
     /// <remarks>
+    /// A new execution is attached by its constructor, so this method is not needed for it.
     /// If this group is terminated, termination of <paramref name="child"/> is requested immediately.
     /// Adding a current child or the root has no effect.
     /// </remarks>
@@ -85,25 +100,21 @@ public class ExecutionGroup : ExecutionCore
     }
 
     /// <summary>
-    /// Gets an existing child <see cref="ExecutionGroup"/> with the specified <paramref name="name"/>,<br/>
-    /// or creates and returns a new one when no match exists.
+    /// Gets the direct child group with the specified name, or creates it if there is none.
     /// </summary>
     /// <param name="isIndependent">
-    /// Whether recursive termination and waiting skip a newly created group by default. An existing group must have the same setting.
+    /// Whether a new group is independent (see <see cref="ExecutionCore.IsIndependent"/>). An existing group must have the same setting.
     /// </param>
-    /// <param name="name">The group name to search for.</param>
-    /// <returns>
-    /// An existing child group whose name matches <paramref name="name"/> using
-    /// <see cref="StringComparison.Ordinal"/>, or a newly created child group.
-    /// </returns>
+    /// <param name="name">The group name, compared using <see cref="StringComparison.Ordinal"/>.</param>
+    /// <returns>The existing or new group.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="name"/> is <see langword="null"/>.</exception>
     /// <exception cref="InvalidOperationException">
-    /// A group with the same name exists, but its independence setting differs from <paramref name="isIndependent"/>.
+    /// A group with this name exists, but its <see cref="ExecutionCore.IsIndependent"/> differs from <paramref name="isIndependent"/>.
     /// </exception>
     /// <exception cref="ObjectDisposedException">This group has been disposed.</exception>
     /// <remarks>
-    /// Matching ignores termination state, so the returned group may already be terminated, and work attached to it terminates immediately.
-    /// Dispose a terminated group so that a later call creates a new group with the same name.
+    /// The returned group may already be terminated, and work attached to it is then terminated immediately.
+    /// Dispose a terminated group so that the next call creates a new one.
     /// </remarks>
     public ExecutionGroup GetOrAddGroup(bool isIndependent, string name)
     {
@@ -134,13 +145,10 @@ public class ExecutionGroup : ExecutionCore
     }
 
     /// <summary>
-    /// Gets a stable array snapshot of the current children.
+    /// Gets a snapshot of the direct children.
     /// </summary>
-    /// <returns>An array containing the current child executions.</returns>
-    /// <remarks>
-    /// Returns a cached snapshot when available; otherwise, builds and caches a new snapshot under synchronization.
-    /// The array is shared with other callers and does not reflect later membership changes. Callers must not modify it.
-    /// </remarks>
+    /// <returns>An array of the current children. Do not modify it: the array is cached and shared with other callers.</returns>
+    /// <remarks>The array does not reflect later changes. No array is allocated while the children are unchanged.</remarks>
     public ExecutionCore[] GetChildren()
     {
         var array = Volatile.Read(ref this.childrenArray);
@@ -156,10 +164,10 @@ public class ExecutionGroup : ExecutionCore
     }
 
     /// <summary>
-    /// Finds a direct child execution by its identifier.
+    /// Finds a direct child by its identifier. Deeper descendants are not searched.
     /// </summary>
-    /// <param name="id">The child execution identifier.</param>
-    /// <returns>The matching child execution, or <see langword="null"/> if not found.</returns>
+    /// <param name="id">The <see cref="ExecutionCore.Id"/> to find.</param>
+    /// <returns>The child, or <see langword="null"/> if there is none.</returns>
     public ExecutionCore? FindChild(int id)
     {
         using (this.Root.SyncObject.EnterScope())
@@ -177,14 +185,13 @@ public class ExecutionGroup : ExecutionCore
     }
 
     /// <summary>
-    /// Attempts to locate a direct child execution and retrieve its cancellation token.
+    /// Gets the cancellation token of a direct child by its identifier. Deeper descendants are not searched.
     /// </summary>
-    /// <param name="id">The child execution identifier.</param>
+    /// <param name="id">The <see cref="ExecutionCore.Id"/> to find.</param>
     /// <param name="cancellationToken">
-    /// When this method returns <see langword="true"/>, contains the child's cancellation token;
-    /// otherwise, the default token.
+    /// The child's token if it was found; otherwise, <see cref="CancellationToken.None"/>.
     /// </param>
-    /// <returns><see langword="true"/> if a child with the specified id exists; otherwise, <see langword="false"/>.</returns>
+    /// <returns><see langword="true"/> if the child was found; otherwise, <see langword="false"/>.</returns>
     public bool TryGetChildCancellationToken(int id, out CancellationToken cancellationToken)
     {
         if (this.FindChild(id) is { } core)
@@ -200,13 +207,12 @@ public class ExecutionGroup : ExecutionCore
     }
 
     /// <summary>
-    /// Propagates an execution signal to all current children, including independent children.
+    /// Forwards a signal to all current children, including independent ones.
     /// </summary>
     /// <param name="signal">The signal to forward.</param>
     /// <remarks>
-    /// Each child receives the signal through <see cref="ExecutionCore.SendSignal(ExecutionSignal)"/>, using a snapshot of the children taken at the start.
-    /// Every child receives the signal even if another child throws.
-    /// A single exception is rethrown after forwarding; multiple exceptions are thrown as an <see cref="AggregateException"/>.
+    /// Every child receives the signal, even if another child throws. After forwarding, a single exception is rethrown unchanged,
+    /// and several exceptions are thrown as an <see cref="AggregateException"/>.
     /// </remarks>
     /// <exception cref="AggregateException">More than one child threw an exception.</exception>
     public override void OnSignalReceived(ExecutionSignal signal)
@@ -237,9 +243,9 @@ public class ExecutionGroup : ExecutionCore
     }
 
     /// <summary>
-    /// Returns a compact debug string for this group.
+    /// Returns a short string for debugging.
     /// </summary>
-    /// <returns>A display string containing the name (or "Group" if empty), the number of children, and the lower 16 bits of the identifier in hexadecimal.</returns>
+    /// <returns>The name (or "Group" if empty), the number of children, and the lower 16 bits of the identifier in hexadecimal.</returns>
     public override string ToString()
     {
         var name = string.IsNullOrEmpty(this.Name) ? "Group" : this.Name;

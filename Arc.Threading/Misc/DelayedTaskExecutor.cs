@@ -7,15 +7,28 @@ using System.Threading;
 using System.Threading.Tasks;
 
 /// <summary>
-/// Provides coalesced, delayed execution for an asynchronous action.
+/// Combines many requests into one delayed run of an asynchronous action. Use it for work such as saving after a burst of changes.
 /// </summary>
 /// <remarks>
-/// Runs never overlap. There is at most one pending delayed run while waiting,<br/>
-/// and at most one additional delayed rerun requested while the action is running. A rerun requested during a failed run is still executed.<br/>
-/// The action is always started on the thread pool, never inline in <see cref="Request"/>.<br/>
-/// Handle action exceptions inside the action to observe failures; <see cref="Request"/> does not expose the background task.<br/>
-/// Cancellation drops pending runs, and later requests are ignored.
+/// <para>
+/// The delay starts at the first request, and later requests do not extend it. Requests during the delay are combined into that run.
+/// Requests during a run schedule one more run, which also waits for the delay and takes place even if the current run fails. Runs never overlap.
+/// </para>
+/// <para>
+/// The action runs on the thread pool, never inside <see cref="Request"/>. Handle exceptions inside the action, because they are not reported to the caller.
+/// Canceling the token drops a run that has not started and makes later requests do nothing. This type does not need to be disposed.
+/// </para>
 /// </remarks>
+/// <example>
+/// <code>
+/// var executor = new DelayedTaskExecutor(
+///     async cancellationToken => await Console.Out.WriteLineAsync("Saved"),
+///     TimeSpan.FromMilliseconds(100),
+///     root.CancellationToken);
+/// executor.Request();
+/// executor.Request(); // Combined with the first request: "Saved" is printed once.
+/// </code>
+/// </example>
 public sealed class DelayedTaskExecutor
 {
     private const int Idle = 0;
@@ -29,17 +42,16 @@ public sealed class DelayedTaskExecutor
     private int state;
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="DelayedTaskExecutor"/> class.
+    /// Initializes a new instance of the <see cref="DelayedTaskExecutor"/> class. Nothing runs until <see cref="Request"/> is called.
     /// </summary>
     /// <param name="action">
-    /// The asynchronous action to execute after the configured delay.
+    /// The asynchronous action to run. It receives <paramref name="cancellationToken"/>.
     /// </param>
     /// <param name="delay">
-    /// The delay before each run, measured from the first request (or, for a rerun, from the end of the previous run).
-    /// Further requests do not restart it.
+    /// The time between the first request and the run, or between the end of a run and the additional run requested during it. Zero runs the action as soon as possible.
     /// </param>
     /// <param name="cancellationToken">
-    /// Cancels pending delays and is passed to the action for cooperative cancellation.
+    /// A token that stops this instance permanently.
     /// </param>
     /// <exception cref="ArgumentNullException"><paramref name="action"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="delay"/> is negative or exceeds 4,294,967,294 milliseconds.</exception>
@@ -56,14 +68,13 @@ public sealed class DelayedTaskExecutor
     }
 
     /// <summary>
-    /// Requests delayed execution. This method is thread-safe and does not block.<br/>
-    /// Requests during the waiting period are coalesced.<br/>
-    /// Requests during execution schedule one additional delayed execution.
+    /// Requests a run after the delay, and returns immediately. Can be called from any thread.
     /// </summary>
     /// <returns>
-    /// <see langword="true"/> if this request scheduled a run or a rerun; otherwise, <see langword="false"/>
-    /// (the request was coalesced, or the cancellation token is canceled).
+    /// <see langword="true"/> if this request scheduled a run; <see langword="false"/> if it was combined with a run that is already scheduled,
+    /// or if the cancellation token is canceled.
     /// </returns>
+    /// <remarks>The run that serves this request sees everything written before the request.</remarks>
     public bool Request()
     {
         if (this.cancellationToken.IsCancellationRequested)

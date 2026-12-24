@@ -3,19 +3,17 @@
 namespace Arc.Threading;
 
 /// <summary>
-/// Represents the return value of a process.<br/>
-/// <see cref="AbortOrComplete.Abort"/>: Abort or Error.<br/>
-/// <see cref="AbortOrComplete.Complete"/>: Complete.
+/// Specifies whether an operation was aborted or completed. For use as a return value in applications; this library does not use it.
 /// </summary>
 public enum AbortOrComplete
 {
     /// <summary>
-    /// The process has been aborted or an error has occurred.
+    /// The operation was aborted, or an error occurred. This is the default value.
     /// </summary>
     Abort,
 
     /// <summary>
-    /// The process completed.
+    /// The operation completed.
     /// </summary>
     Complete,
 }

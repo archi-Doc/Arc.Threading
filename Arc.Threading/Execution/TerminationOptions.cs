@@ -5,19 +5,19 @@ using System;
 namespace Arc.Threading;
 
 /// <summary>
-/// Specifies optional behavior for termination and wait operations of an <see cref="ExecutionCore"/>.<br/>
-/// By default, descendants marked as <see cref="ExecutionCore.IsIndependent"/> and their subtrees are excluded; the target itself is included.
+/// Specifies which descendants a termination request or wait includes.
 /// </summary>
+/// <remarks>The target of the call itself is always included. See <see cref="ExecutionCore.IsIndependent"/>.</remarks>
 [Flags]
 public enum TerminationOptions : byte
 {
     /// <summary>
-    /// No options are set. Independent descendants and their subtrees are excluded.
+    /// Skips independent descendants and their subtrees. This is the default.
     /// </summary>
     None = 0,
 
     /// <summary>
-    /// Includes independent descendants and their subtrees in the termination or wait target.
+    /// Includes independent descendants and their subtrees.
     /// </summary>
     IncludeIndependent = 1 << 0,
 }

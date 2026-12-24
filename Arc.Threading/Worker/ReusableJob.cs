@@ -9,17 +9,27 @@ using System.Threading;
 namespace Arc.Threading;
 
 /// <summary>
-/// Represents a reusable worker job without a completion wait primitive.
-/// Use <see cref="ReusableTaskJob"/> for asynchronous waits or <see cref="ReusableBlockingJob"/> for blocking waits.
+/// Represents a job for <see cref="ReusableJobWorker{TJob}"/> that nobody waits for. This is the base class of all job types.
 /// </summary>
 /// <remarks>
-/// Initialize custom fields before submission. Do not mutate or return a submitted job until its wait completes.<br/>
-/// Jobs use reference equality. A copy made with a <c>with</c> expression is a new job in the <see cref="ReusableJobState.Initial"/> state.
+/// <para>
+/// Derive a <c>record class</c> and add properties for the input and output of the job. Choose the base class by how callers wait:
+/// <see cref="ReusableTaskJob"/> to await the job (recommended), <see cref="ReusableBlockingJob"/> to block a thread,
+/// or <see cref="ReusableJob"/> if nobody waits for an individual job.
+/// </para>
+/// <para>
+/// Set your properties before adding the job, and do not change the job until it has finished.
+/// Properties keep their values when a job is reused, so set all of them after renting a job.
+/// </para>
+/// <para>
+/// Jobs are compared by reference. A copy made with a <c>with</c> expression has the same property values, but is a new job in the <see cref="ReusableJobState.Initial"/> state.
+/// The compiler generates <c>GetHashCode()</c> from the properties of a derived record; override it to call the base method if you use jobs as keys.
+/// </para>
 /// </remarks>
 public record class ReusableJob
 {
     /// <summary>
-    /// Throws an <see cref="InvalidOperationException"/> indicating that the job has no synchronization primitive.
+    /// Throws the exception for a job that cannot be waited for. Used by the wait methods of the job types.
     /// </summary>
     /// <exception cref="InvalidOperationException">Always thrown.</exception>
     [DoesNotReturn]
@@ -35,11 +45,11 @@ public record class ReusableJob
 #pragma warning restore SA1401 // Fields should be private
 
     /// <summary>
-    /// Gets the current state of the reusable job.
+    /// Gets the current state of this job. After a wait, use it to tell <see cref="ReusableJobState.Completed"/> from <see cref="ReusableJobState.Aborted"/>.
     /// </summary>
     /// <remarks>
-    /// <see cref="ReusableJobState.Completed"/> is set before the worker's completion hook runs, and can still change to <see cref="ReusableJobState.Aborted"/>.
-    /// Read the outcome after the job's wait completes.
+    /// Do not poll this value to detect the end of a job. It is set shortly before the worker has finished with the job, and <see cref="ReusableJobState.Completed"/> can still change to <see cref="ReusableJobState.Aborted"/>.
+    /// Wait for the job instead.
     /// </remarks>
     public ReusableJobState State
     {
@@ -48,28 +58,28 @@ public record class ReusableJob
     }
 
     /// <summary>
-    /// Gets the options that control the behavior of this job. They are assigned when the job is rented, and reset when it is returned.
+    /// Gets the options that were specified when the job was rented.
     /// </summary>
     public ReusableJobOptions Options { get; internal set; }
 
     /// <summary>
-    /// Gets a value indicating whether the job object is automatically returned to the pool when it completes or is aborted.
+    /// Gets a value indicating whether the worker returns this job to the pool when it finishes.
     /// </summary>
     public bool ReturnsToPoolOnCompletion => (this.Options & ReusableJobOptions.ReturnToPoolOnCompletion) != 0;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ReusableJob"/> class.
     /// </summary>
+    /// <remarks>Normally called by <see cref="ReusableJobWorker{TJob}.Rent(ReusableJobOptions)"/>. A derived type needs a public parameterless constructor.</remarks>
     public ReusableJob()
     {
         this._PrepareSynchronizationPrimitive();
     }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="ReusableJob"/> class as a copy of another job.<br/>
-    /// Used by <c>with</c> expressions: the copy starts in the <see cref="ReusableJobState.Initial"/> state with default options and its own synchronization primitive.
+    /// Initializes a new instance of the <see cref="ReusableJob"/> class for a <c>with</c> expression.
     /// </summary>
-    /// <param name="original">The job to copy. Its state, options, and synchronization primitive are not copied.</param>
+    /// <param name="original">The copied job. Its state, options, and wait primitive are not copied.</param>
     /// <exception cref="ArgumentNullException"><paramref name="original"/> is <see langword="null"/>.</exception>
     protected ReusableJob(ReusableJob original)
     {
@@ -80,16 +90,16 @@ public record class ReusableJob
     /// <summary>
     /// Determines whether the specified job is this instance.
     /// </summary>
-    /// <param name="other">The job to compare with this instance.</param>
+    /// <param name="other">The job to compare.</param>
     /// <returns><see langword="true"/> if <paramref name="other"/> is this instance; otherwise, <see langword="false"/>.</returns>
-    /// <remarks>Jobs use reference equality, because their state changes while they are processed and pooled.</remarks>
+    /// <remarks>Jobs are compared by reference, because their contents change while they are processed and reused.</remarks>
     public virtual bool Equals(ReusableJob? other)
         => ReferenceEquals(this, other);
 
     /// <summary>
-    /// Returns a hash code based on the identity of this instance.
+    /// Gets a hash code that identifies this instance and does not change.
     /// </summary>
-    /// <returns>A hash code that does not change while the job is processed or pooled.</returns>
+    /// <returns>The hash code.</returns>
     public override int GetHashCode()
         => RuntimeHelpers.GetHashCode(this);
 

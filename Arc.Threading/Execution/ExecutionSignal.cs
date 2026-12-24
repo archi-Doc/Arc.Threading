@@ -3,31 +3,37 @@
 namespace Arc.Threading;
 
 /// <summary>
-/// Represents the method that handles an <see cref="ExecutionSignal"/> sent to an <see cref="ExecutionCore"/>.
+/// Handles a signal sent to an execution, in place of <see cref="ExecutionCore.OnSignalReceived(ExecutionSignal)"/>.
 /// </summary>
 /// <param name="core">The execution that received the signal.</param>
 /// <param name="signal">The received signal.</param>
+/// <remarks>
+/// A handler replaces the default behavior. On a group, signals are then not forwarded to the children unless the handler does so.
+/// </remarks>
 public delegate void ExecutionSignalHandler(ExecutionCore core, ExecutionSignal signal);
 
 /// <summary>
-/// Specifies the signal sent to an <see cref="ExecutionCore"/>.
+/// Specifies a signal sent by <see cref="ExecutionCore.SendSignal(ExecutionSignal)"/>.
 /// </summary>
-/// <remarks>Task and thread cores handle only <see cref="Start"/>, and groups forward every signal to their children by default. Other signals require a custom handler; use <see cref="ExecutionCore.RequestTermination(TerminationOptions)"/> for cancellation.</remarks>
+/// <remarks>
+/// Only <see cref="Start"/> has a built-in effect. <see cref="Cancel"/> and <see cref="Terminate"/> are notifications for your own handlers;
+/// use <see cref="ExecutionCore.RequestTermination(TerminationOptions)"/> to cancel an execution.
+/// </remarks>
 public enum ExecutionSignal : byte
 {
     /// <summary>
-    /// Requests the start of the execution.<br/>
-    /// A task or thread core starts at most once; the signal is required when it was created with <see cref="ExecutionCoreOptions.DelayedStart"/>.
+    /// Starts a thread or task core that has not started yet. A core starts at most once, and later signals are ignored.
     /// </summary>
+    /// <remarks>Needed only for cores created with <see cref="ExecutionCoreOptions.DelayedStart"/> or with a deferred start in a derived constructor.</remarks>
     Start,
 
     /// <summary>
-    /// Delivers an application-defined cancellation signal. It does not cancel the execution by itself.
+    /// An application-defined cancellation notification. It does not cancel the execution.
     /// </summary>
     Cancel,
 
     /// <summary>
-    /// Delivers an application-defined termination signal. It does not terminate the execution by itself.
+    /// An application-defined termination notification. It does not terminate the execution.
     /// </summary>
     Terminate,
 }
